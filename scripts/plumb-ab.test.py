@@ -41,6 +41,15 @@ def run_suite(*args):
     return p.returncode, json.loads(p.stdout)
 
 
+def run_preflight(*args):
+    p = subprocess.run(
+        [sys.executable, SCRIPT, "--preflight", *args],
+        text=True,
+        capture_output=True,
+    )
+    return p.returncode, json.loads(p.stdout)
+
+
 def blocks(abba_r, baab_r, n_abba=4, n_baab=4, digest="d"):
     lines = []
     for _ in range(n_abba):
@@ -312,6 +321,184 @@ class PlumbAbTests(unittest.TestCase):
             self.assertEqual((rc, d["verdict"], d["controls_status"]), (0, "ACCEPT", "NOT_RUN"))
             self.assertIn("A/A not run", d["reason"])
             self.assertNotIn("A/A timing gates passed", d["reason"])
+
+    # --- v7.0.0 preflight, per-case blocks, optional min_save_ns, diagnostics ---
+
+    def test_preflight_ranks_slots_sensitivity_and_no_block_reads(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = base_plan(
+                blocks=18,
+                blocks_by_case={"page": 8},
+                guards=["tiny", "write", "miss"],
+                aa=["same_page"],
+            )
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps(plan) + "\n", encoding="utf-8")
+            # Intentionally create NO .blocks files; preflight must not require or read them.
+            rc, d = run_preflight(str(plan_path), "--q", "0.90", "--json")
+            self.assertEqual((rc, d["verdict"], d["scope"]), (0, "READY", "planning_only"))
+            self.assertNotEqual(d["verdict"], "ACCEPT")
+            # Slots: page=8, tiny/write/miss/same_page=18 each -> 4 * (8 + 4*18) = 320
+            self.assertEqual((d["cases"], d["slots"]), (5, 320))
+            self.assertEqual(d["per_case"]["page"]["need"], 7)
+            self.assertEqual(d["per_case"]["page"]["tail"], "9/256")
+            self.assertEqual(d["per_case"]["page"]["missing_order_probability"], "1/128")
+            self.assertEqual(d["per_case"]["tiny"]["need"], 13)
+            self.assertEqual(d["per_case"]["tiny"]["tail"], "1577/32768")
+            self.assertEqual(d["per_case"]["tiny"]["missing_order_probability"], "1/131072")
+            sens = d["sensitivity"]
+            self.assertEqual((sens["scope"], sens["ab_cases"]), ("relative_sign_only", 4))
+            self.assertGreater(sens["indep_all_ab_pass"], 0.75)
+            self.assertLessEqual(sens["no_indep_lower_ab_pass"], sens["indep_all_ab_pass"])
+
+            # Without --q, sensitivity is None.
+            rc0, d0 = run_preflight(str(plan_path))
+            self.assertEqual((rc0, d0["verdict"], d0["sensitivity"]), (0, "READY", None))
+
+            # No finite bound on an override case -> exit 3 INSUFFICIENT_EVIDENCE.
+            bad_n = base_plan(blocks=16, blocks_by_case={"page": 4}, guards=["tiny"], aa=[])
+            p2 = root / "p2.json"
+            p2.write_text(json.dumps(bad_n) + "\n", encoding="utf-8")
+            rc3, d3 = run_preflight(str(p2), "--q", "0.9")
+            self.assertEqual((rc3, d3["verdict"], d3["sensitivity"]), (3, "INSUFFICIENT_EVIDENCE", None))
+
+            # Bad --q -> exit 2 INVALID.
+            rc2, d2 = run_preflight(str(plan_path), "--q", "1.5")
+            self.assertEqual((rc2, d2["verdict"]), (2, "INVALID"))
+
+    def test_suite_blocks_by_case_scoring_and_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = base_plan(blocks=12, blocks_by_case={"page": 8}, guards=["tiny"], aa=[])
+            plan_path, _ = write_suite(root, plan, {
+                "page": make_rows([("ABBA", "100", "85")] * 4 + [("BAAB", "100", "85")] * 4),
+                "tiny": make_rows([("ABBA", "100", "100")] * 6 + [("BAAB", "100", "100")] * 6),
+            })
+            rc, d = run_suite(str(plan_path))
+            self.assertEqual((rc, d["verdict"], d["controls_status"]), (0, "ACCEPT", "NOT_RUN"))
+            self.assertEqual(d["cases"]["page"]["blocks"], 8)
+            self.assertEqual(d["cases"]["tiny"]["blocks"], 12)
+            self.assertEqual(d["policy"]["blocks_by_case"], {"page": 8})
+
+        # Mismatched count against blocks_by_case -> exit 2.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = base_plan(blocks=12, blocks_by_case={"page": 8}, guards=["tiny"], aa=[])
+            plan_path, _ = write_suite(root, plan, {
+                "page": make_rows([("ABBA", "100", "85")] * 6 + [("BAAB", "100", "85")] * 6),
+                "tiny": make_rows([("ABBA", "100", "100")] * 6 + [("BAAB", "100", "100")] * 6),
+            })
+            rc, d = run_suite(str(plan_path))
+            self.assertEqual((rc, d["verdict"]), (2, "REJECT"))
+            self.assertEqual(d["cases"]["page"]["verdict"], "INVALID")
+
+        # Unknown case ID or bool in blocks_by_case -> exit 2.
+        for bad_bbc in ({"ghost": 8}, {"page": True}, {"page": 0}, "nope"):
+            with tempfile.TemporaryDirectory() as td:
+                p = base_plan(blocks_by_case=bad_bbc, guards=["tiny"], aa=[])
+                plan_path, _ = write_suite(Path(td), p, {})
+                rc, d = run_suite(str(plan_path))
+                self.assertEqual((rc, d["verdict"]), (2, "REJECT"), bad_bbc)
+
+    def test_optional_min_save_ns_counterexample_ties_and_regression_priority(self):
+        # 6 blocks saving 400000 ns (4ms -> 3.6ms) + 2 blocks saving 100000 ns (1ms -> 0.9ms).
+        # Every block improves 10% and median saving is 400000 ns, but only 6/8 clear 150000 ns (need 7/8).
+        hetero_primary = make_rows(
+            [("ABBA", "4000000", "3600000")] * 3 + [("ABBA", "1000000", "900000")]
+            + [("BAAB", "4000000", "3600000")] * 3 + [("BAAB", "1000000", "900000")]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = base_plan(min_win="5", min_save_ns="150000", guards=["tiny"], aa=[])
+            plan_path, _ = write_suite(root, p, {
+                "page": hetero_primary,
+                "tiny": make_rows([("ABBA", "100", "100")] * 4 + [("BAAB", "100", "100")] * 4),
+            })
+            rc, d = run_suite(str(plan_path))
+            self.assertEqual((rc, d["verdict"], d["scope"]), (3, "REJECT", "paired_timing_only"))
+            self.assertEqual(d["blocking"], ["page"])
+            self.assertEqual(d["cases"]["page"]["absolute"]["above"], 6)
+            self.assertEqual(d["cases"]["page"]["absolute"]["verdict"], "INSUFFICIENT_EVIDENCE")
+
+        # Lower floor (90000 ns) -> all 8/8 clear both relative and absolute -> ACCEPT.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = base_plan(min_win="5", min_save_ns="90000", guards=["tiny"], aa=[])
+            plan_path, _ = write_suite(root, p, {
+                "page": hetero_primary,
+                "tiny": make_rows([("ABBA", "100", "100")] * 4 + [("BAAB", "100", "100")] * 4),
+            })
+            rc, d = run_suite(str(plan_path))
+            self.assertEqual((rc, d["verdict"], d["scope"]), (0, "ACCEPT", "paired_timing_only"))
+            self.assertEqual(d["cases"]["page"]["absolute"]["verdict"], "PASS")
+
+        # Exact tie on min_save_ns -> exit 3; one order failing min_save_ns -> exit 3.
+        tie_abs = make_rows([("ABBA", "1000", "800")] * 4 + [("BAAB", "1000", "800")] * 4)
+        rc, d = run_stdin(tie_abs, "--blocks", "8", "--parity", "--min-win", "5", "--min-save-ns", "200")
+        self.assertEqual((rc, d["verdict"]), (3, "INSUFFICIENT_EVIDENCE"))
+        self.assertEqual(d["absolute"]["equal"], 8)
+
+        # Relative CONFIRMED_REGRESSION still returns exit 1 even when min_save_ns is active.
+        reg_rows = make_rows([("ABBA", "1000", "1200")] * 4 + [("BAAB", "1000", "1200")] * 4)
+        rc, d = run_stdin(reg_rows, "--blocks", "8", "--parity", "--min-win", "5", "--min-save-ns", "50")
+        self.assertEqual((rc, d["verdict"]), (1, "CONFIRMED_REGRESSION"))
+
+        # --guard + --min-save-ns rejected; null/zero min_save_ns rejected.
+        rc, d = run_stdin(tie_abs, "--blocks", "8", "--parity", "--guard", "--min-save-ns", "50")
+        self.assertEqual((rc, d["verdict"]), (2, "INVALID"))
+        for bad_ms in (None, "0", "-5", "NaN"):
+            with tempfile.TemporaryDirectory() as td:
+                p = base_plan(min_save_ns=bad_ms, guards=["tiny"], aa=[])
+                plan_path, _ = write_suite(Path(td), p, {})
+                rc, d = run_suite(str(plan_path))
+                self.assertEqual((rc, d["verdict"]), (2, "REJECT"), bad_ms)
+
+    def test_aa_null_and_zero_max_regress_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = base_plan(aa=None, guards=["tiny"])
+            plan_path, _ = write_suite(Path(td), p, {})
+            rc, d = run_preflight(str(plan_path))
+            self.assertEqual((rc, d["verdict"]), (2, "INVALID"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = base_plan(max_regress="0", guards=["tiny"], aa=["same_page"])
+            plan_path, _ = write_suite(Path(td), p, {})
+            rc_p, d_p = run_preflight(str(plan_path))
+            rc_s, d_s = run_suite(str(plan_path))
+            self.assertEqual((rc_p, d_p["verdict"]), (2, "INVALID"))
+            self.assertEqual((rc_s, d_s["verdict"]), (2, "REJECT"))
+
+    def test_order_status_dependence_advisory_and_fifo_nonblocking(self):
+        # Exact 5% gap (1.03 vs 1.0815 -> ratio 1.05): within.
+        rc, d = run_stdin(
+            make_rows([("ABBA", "10300", "10000")] * 4 + [("BAAB", "10815", "10000")] * 4),
+            "--blocks", "8", "--parity", "--min-win", "0", "--max-order-gap", "5",
+        )
+        self.assertEqual((rc, d["verdict"], d["order_status"]), (0, "PASS", "within"))
+        self.assertTrue(d["dependence"]["advisory_only"])
+        self.assertIn("lag1_autocorr", d["dependence"])
+        self.assertIn("margin_sign_runs", d["dependence"])
+
+        # Just above 5% gap (1.03 vs 1.0816 -> penalized floor < 1): penalized_unclear.
+        rc, d = run_stdin(
+            make_rows([("ABBA", "10300", "10000")] * 4 + [("BAAB", "10816", "10000")] * 4),
+            "--blocks", "8", "--parity", "--min-win", "0", "--max-order-gap", "5",
+        )
+        self.assertEqual((rc, d["verdict"], d["order_status"]), (3, "INSUFFICIENT_EVIDENCE", "penalized_unclear"))
+
+        # Non-regular FIFO in suite rejects cleanly without blocking.
+        if hasattr(os, "mkfifo"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                p = base_plan(guards=["tiny"], aa=[])
+                plan_path, _ = write_suite(root, p, {
+                    "page": make_rows([("ABBA", "100", "85")] * 4 + [("BAAB", "100", "85")] * 4),
+                })
+                os.mkfifo(root / "tiny.blocks")
+                rc, d = run_suite(str(plan_path))
+                self.assertEqual((rc, d["verdict"]), (2, "REJECT"))
+                self.assertEqual(d["cases"]["tiny"]["verdict"], "INVALID")
 
 
 if __name__ == "__main__":

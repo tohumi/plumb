@@ -1,6 +1,6 @@
 # Invariant-directed bug hunting
 
-For `/plumb bug`, `/plumb stress` or an explicit combined request. Rank by production reachability, consequence and silent-failure risk. Bound CPU, memory, time and side effects. Never inject faults into the user's checkout, live services, signing or publishing.
+For `/plumb bug`, `/plumb stress` or an explicit combined request. Rank by production reachability, consequence and silent-failure risk; verify reachability through advertised public capabilities, not crate internals alone. Bound CPU, memory, time and side effects. Never introduce test defects into the user's checkout, live services, signing or publishing.
 
 ## Choose a transition
 
@@ -13,16 +13,16 @@ Write `setup → trigger → observer → independent oracle`. Use the native ru
 | State desync | Explore 2–3 keys with insert, update, delete-last, double-delete, clear and bulk load. After every step compare **all** public views and ordering to a rebuilding model. |
 | Retention | Keep the newest root observably live while replacing generations at fixed cardinality. Inspect post-GC retaining paths; release that root as control. Cycles or allocation stacks alone don't prove retention. |
 | Algorithmic blowup | Generate absent, valid-late and almost-valid closers; vary length and nesting independently. Count comparisons/rescans beyond required output. A timing ratio isn't a complexity proof. |
-| Spec rules | Vary one rule per pair. Check acceptance, errors and positions against an independent reference. Compare explicit types and floating sign bits: ordinary equality can merge booleans with integers or signed zeros. |
+| Spec rules | Vary one rule per pair. Check acceptance, errors and positions against an independent reference; validate fixtures with native spec tools when present and verify conformance-suite exceptions before filing. Compare explicit types and floating sign bits: ordinary equality can merge booleans with integers or signed zeros. |
 | Concurrency | Force legal `read → invalidate → publish` interleavings with barriers, not sleeps. Check pending operations, real-time precedence and the promised consistency model. Use native race/UB tools; run Clang ASan/UBSan and TSan in **separate builds**. |
 
 ## Pipeline probes
 
-Use the [frozen obligation matrix](multipliers.md#pipeline-proof-gate). On a disposable, unprivileged, nonpublishing workflow, fail one required shard, omit another, remove a native helper, crash a background smoke process and force timeout/cancellation. Verify the **required gate** cannot go green, not just that a step failed. Exercise legitimate skips and fork permissions without secrets. Change a cache input, restore stale outputs and compare a cold rebuild; inspect the next normal run for leaked state. Report untested events explicitly.
+Use the [frozen obligation matrix](multipliers.md#pipeline-proof-gate). Use only authorized disposable, isolated, nonpublishing runs without sensitive env vars. Verify a missing shard or native helper, a smoke child exiting nonzero, missing completion, timeout and cancellation cannot yield a successful required gate, not just that a step failed. Check permitted skips and the next clean run. Change a cache input, restore stale outputs and compare a cold rebuild; inspect the next normal run for leaked state. Report untested events explicitly.
 
 ## Validate and minimize
 
-1. Instrument a transition hit. On a disposable copy inject a plausible fault (miss invalidation, drop sentinel, clobber shared state, flip a boundary). Require the oracle to detect **that fault**. A surviving mutant invalidates that negative result; a killed one does not prove completeness.
+1. Instrument a transition hit. On a disposable copy seed a plausible defect (miss invalidation, drop sentinel, overwrite shared state, flip a boundary). Require the oracle to catch **that defect**. A surviving mutant invalidates that negative result; a killed one does not prove completeness.
 2. Restore the original. Mutate histories while preserving reachability. On stateful paths always probe `valid state → interruption/rejection → immediate result → known-good operation → compare all promised state to a fresh model`.
-3. Shrink the witness without changing the violated invariant. Replay deterministic failures twice from clean state; for races retain the forced schedule and report reproducibility. If authorized, fix the root cause and add a native contract test that fails before and passes after.
-4. Report `invariant | reached | oracle validated | result | minimized witness`, plus untested high-risk transitions. Separate existing bugs from optimization regressions.
+3. Shrink the witness without changing the violated invariant. Compile and run drafted checks on a clean baseline before counting any defect. Replay deterministic failures twice from clean state; for races retain the forced schedule and report reproducibility. If authorized, fix the root cause and add a native contract test that fails before and passes after.
+4. Separate request, acknowledgment and completion. Tag accepted work; check each terminal outcome, not just totals. Isolate hanging cases. Record `contract | reached state | independent expectation | failing replay | passing neighbor`; distinguish defects, documented limitations and open contract questions, plus untested high-risk transitions. Separate existing bugs from optimization regressions.

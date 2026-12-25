@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Plumb 6.3.0 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
+"""Plumb 6.5.0-exp — fixed-sample ABBA/BAAB sign bounds. Standard library only.
 
-Confirmation requires --blocks N --parity. A is original, B candidate.
-Exit 0 PASS, 1 regression/parity mismatch, 2 invalid, 3 insufficient.
+Confirmation requires --blocks N --parity (single case) or --suite PLAN.json
+(frozen native speed suite). A is original, B candidate.
+Exit 0 PASS/ACCEPT, 1 regression/parity mismatch, 2 invalid, 3 insufficient.
 """
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -14,6 +16,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -22,13 +25,24 @@ import threading
 import time
 from contextlib import suppress
 from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
 
 
 ORDERS = ('ABBA', 'BAAB')
 MAX_BLOCKS = 10000
 MAX_OUTPUT = 1 << 20
+MAX_PLAN_BYTES = 65536
+MAX_SUITE_CASES = 64
 MIN_NUMBER = Fraction(1, 10**300)
 MIN_TIME = Fraction(1, 10**32)
+CASE_ID_RE = re.compile(r'[a-z][a-z0-9_-]{0,63}')
+PLAN_REQUIRED = frozenset({
+    'version', 'run', 'original', 'candidate', 'harness',
+    'blocks', 'alpha', 'min_win', 'max_regress', 'max_order_gap',
+    'primary', 'guards',
+})
+PLAN_ALLOWED = PLAN_REQUIRED | frozenset({'aa'})
 
 
 class Mismatch(Exception):
@@ -42,7 +56,9 @@ class Parser(argparse.ArgumentParser):
 
 def decimal(token):
     # Bound the exponent before Fraction can expand it. No NaN, infinity or p/q.
-    if len(token) > 64 or not re.fullmatch(r'[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?', token):
+    if not isinstance(token, str) or len(token) > 64 or not re.fullmatch(
+        r'[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?', token
+    ):
         raise ValueError('expected a bounded decimal')
     value = Fraction(token)
     if value and not MIN_NUMBER <= abs(value) <= MIN_NUMBER.denominator:
@@ -50,7 +66,14 @@ def decimal(token):
     return value
 
 
-def options():
+def validate_margins(alpha, min_win, max_regress, max_order_gap, blocks):
+    if not (0 < alpha < Fraction(1, 2) and 0 <= min_win < 100 and max_regress >= 0 and max_order_gap >= 0):
+        raise ValueError('require 0 < alpha < 0.5, 0 <= min-win < 100 and nonnegative regression/order margins')
+    if blocks is not None and not (type(blocks) is int and 1 <= blocks <= MAX_BLOCKS):
+        raise ValueError(f'blocks must be 1..{MAX_BLOCKS}')
+
+
+def options(argv):
     ap = Parser(description=__doc__, allow_abbrev=False)
     ap.add_argument('cmds', nargs='*', help='two quoted argv strings, no shell; each runs in a fresh empty directory')
     ap.add_argument('--stdin', action='store_true', help='read ORDER t:digest t:digest t:digest t:digest in ns/op')
@@ -65,17 +88,14 @@ def options():
     ap.add_argument('--timeout', type=decimal, help='seconds per cold command (default 300)')
     ap.add_argument('--seed', type=int, help='replay a cold schedule (default fresh)')
     ap.add_argument('--json', action='store_true')
-    a = ap.parse_args()
-    if not (0 < a.alpha < Fraction(1, 2) and 0 <= a.min_win < 100 and a.max_regress >= 0 and a.max_order_gap >= 0):
-        ap.error('require 0 < alpha < 0.5, 0 <= min-win < 100 and nonnegative regression/order margins')
-    if a.blocks is not None and not 1 <= a.blocks <= MAX_BLOCKS:
-        ap.error(f'blocks must be 1..{MAX_BLOCKS}')
+    a = ap.parse_args(argv)
+    validate_margins(a.alpha, a.min_win, a.max_regress, a.max_order_gap, a.blocks)
     if a.stdin:
         if a.cmds or any(x is not None for x in (a.warmup, a.timeout, a.seed)):
             ap.error('commands, warmup, timeout and seed are cold-only')
     else:
         if len(a.cmds) != 2:
-            ap.error('provide --stdin or two commands')
+            ap.error('provide --stdin, --suite PLAN.json, or two commands')
         if not 0 <= (a.warmup or 0) <= MAX_BLOCKS or a.timeout is not None and not 0 < a.timeout <= 86400:
             ap.error(f'warmup must be 0..{MAX_BLOCKS} and timeout in (0,86400]')
         if a.seed is None:
@@ -267,6 +287,282 @@ def score(blocks, checked, a):
     return out, 'INSUFFICIENT_EVIDENCE', reason
 
 
+def open_regular_nofollow(path, max_bytes=None):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f'{path.name}: cannot open regular file ({exc.strerror or exc})') from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'{path.name}: not a regular file')
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f'{path.name}: exceeds {max_bytes} bytes')
+        with os.fdopen(fd, 'rb') as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1) if max_bytes is not None else fh.read()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError(f'{path.name}: exceeds {max_bytes} bytes')
+        return data, (st.st_dev, st.st_ino)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def load_strict_json(raw_bytes):
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError('plan is not valid UTF-8') from exc
+
+    def no_dups(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'duplicate JSON key: {k}')
+            obj[k] = v
+        return obj
+
+    def reject_const(token):
+        raise ValueError(f'non-finite JSON constant: {token}')
+
+    try:
+        data = json.loads(text, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'invalid JSON: {exc.msg}') from exc
+    if not isinstance(data, dict):
+        raise ValueError('plan root must be a JSON object')
+    return data
+
+
+def validate_case_id(cid, label):
+    if not isinstance(cid, str) or not CASE_ID_RE.fullmatch(cid):
+        raise ValueError(f'invalid {label} case id')
+    return cid
+
+
+def parse_suite_plan(plan_path):
+    raw_bytes, plan_ino = open_regular_nofollow(plan_path, max_bytes=MAX_PLAN_BYTES)
+    plan_sha = hashlib.sha256(raw_bytes).hexdigest()
+    obj = load_strict_json(raw_bytes)
+    keys = set(obj.keys())
+    missing = sorted(PLAN_REQUIRED - keys)
+    extra = sorted(keys - PLAN_ALLOWED)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append('missing keys: ' + ','.join(missing))
+        if extra:
+            parts.append('unknown keys: ' + ','.join(extra))
+        raise ValueError('; '.join(parts))
+    if type(obj['version']) is not int or obj['version'] != 1:
+        raise ValueError('plan version must be integer 1')
+    identities = {}
+    for field in ('run', 'original', 'candidate', 'harness'):
+        val = obj[field]
+        if not isinstance(val, str) or not val.strip() or len(val) > 256:
+            raise ValueError(f'plan {field} must be a nonempty string (<= 256 chars)')
+        identities[field] = val
+    blocks = obj['blocks']
+    alpha = decimal(obj['alpha'])
+    min_win = decimal(obj['min_win'])
+    max_regress = decimal(obj['max_regress'])
+    max_order_gap = decimal(obj['max_order_gap'])
+    validate_margins(alpha, min_win, max_regress, max_order_gap, blocks)
+
+    primary = validate_case_id(obj['primary'], 'primary')
+    guards_raw = obj['guards']
+    if not isinstance(guards_raw, list) or not guards_raw:
+        raise ValueError('guards must be a nonempty list')
+    guards = [validate_case_id(c, 'guard') for c in guards_raw]
+    aa_raw = obj.get('aa')
+    if aa_raw is not None:
+        if not isinstance(aa_raw, list):
+            raise ValueError('aa must be a list of case ids')
+        aa = [validate_case_id(c, 'aa') for c in aa_raw]
+    else:
+        aa = []
+
+    ordered_roles = [(primary, 'primary')] + [(g, 'guard') for g in guards] + [(c, 'aa') for c in aa]
+    seen_ids = set()
+    for cid, _ in ordered_roles:
+        if cid in seen_ids:
+            raise ValueError(f'duplicate or overlapping case id: {cid}')
+        seen_ids.add(cid)
+    if len(ordered_roles) > MAX_SUITE_CASES:
+        raise ValueError(f'suite exceeds {MAX_SUITE_CASES} cases')
+
+    return dict(
+        plan_sha256=plan_sha,
+        plan_ino=plan_ino,
+        blocks=blocks,
+        alpha=alpha,
+        min_win=min_win,
+        max_regress=max_regress,
+        max_order_gap=max_order_gap,
+        ordered_roles=ordered_roles,
+        aa_declared=bool(aa),
+        **identities,
+    )
+
+
+def run_suite(argv):
+    def reject(exit_code, reason, extra=None):
+        payload = dict(scope='relative_timing_only', verdict='REJECT', exit_code=exit_code, reason=reason)
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, allow_nan=False))
+        return exit_code
+
+    if len(argv) not in (2, 3) or argv[0] != '--suite' or (len(argv) == 3 and argv[2] != '--json'):
+        return reject(2, 'suite syntax is: --suite PLAN.json [--json]')
+    plan_arg = argv[1]
+    if not plan_arg or plan_arg.startswith('-'):
+        return reject(2, 'missing plan path after --suite')
+
+    plan_path = Path(plan_arg)
+    try:
+        plan = parse_suite_plan(plan_path)
+    except (ValueError, OSError, OverflowError) as exc:
+        return reject(2, str(exc))
+
+    ev_dir = plan_path.parent
+    expected_files = {f'{cid}.blocks': cid for cid, _ in plan['ordered_roles']}
+    expected_entries = set(expected_files.keys()) | {plan_path.name}
+    extra_entries = []
+    try:
+        for entry in sorted(os.listdir(ev_dir)):
+            if entry not in expected_entries:
+                extra_entries.append(entry)
+    except OSError as exc:
+        return reject(2, f'cannot list evidence directory: {exc.strerror or exc}')
+
+    seen_inos = {plan['plan_ino']}
+    cases_out = {}
+    has_exit1 = False
+    has_exit2 = bool(extra_entries)
+    has_exit3 = False
+    blocking = []
+    aa_all_pass = True
+
+    def make_case_opts(is_guard):
+        return SimpleNamespace(
+            blocks=plan['blocks'],
+            parity=True,
+            guard=is_guard,
+            min_win=plan['min_win'],
+            max_regress=plan['max_regress'],
+            max_order_gap=plan['max_order_gap'],
+            alpha=plan['alpha'],
+        )
+
+    for cid, role in plan['ordered_roles']:
+        fpath = ev_dir / f'{cid}.blocks'
+        try:
+            raw_bytes, ino = open_regular_nofollow(fpath)
+            if ino in seen_inos:
+                raise ValueError('reused or aliased inode')
+            seen_inos.add(ino)
+            try:
+                text = raw_bytes.decode('utf-8')
+            except UnicodeDecodeError as exc:
+                raise ValueError('block file is not valid UTF-8') from exc
+            first, sep, rest = text.partition('\n')
+            first = first.rstrip('\r')
+            expected_hdr = f'# plumb-suite-v1 {plan["plan_sha256"]} {cid}'
+            if first != expected_hdr:
+                raise ValueError('missing or mismatched suite header')
+            if not sep or not rest.strip():
+                raise ValueError('no blocks after header')
+            blocks, checked = stdin_blocks(io.StringIO(rest), True)
+            if len(blocks) != plan['blocks']:
+                raise ValueError(f'expected {plan["blocks"]} blocks, got {len(blocks)}')
+
+            if role == 'aa':
+                g_opts = make_case_opts(True)
+                fwd_sum, fwd_v, fwd_r = score(blocks, checked, g_opts)
+                swapped = [('BAAB' if o == 'ABBA' else 'ABBA', t) for o, t in blocks]
+                rev_sum, rev_v, rev_r = score(swapped, checked, g_opts)
+                if fwd_v == 'PASS' and rev_v == 'PASS':
+                    cases_out[cid] = dict(role=role, verdict='PASS', reason='symmetric A/A equivalence holds',
+                                          forward=dict(fwd_sum, verdict=fwd_v, reason=fwd_r),
+                                          reverse=dict(rev_sum, verdict=rev_v, reason=rev_r))
+                else:
+                    aa_all_pass = False
+                    has_exit3 = True
+                    blocking.append(cid)
+                    cases_out[cid] = dict(role=role, verdict='INSUFFICIENT_EVIDENCE',
+                                          reason='A/A control failed symmetric equivalence',
+                                          forward=dict(fwd_sum, verdict=fwd_v, reason=fwd_r),
+                                          reverse=dict(rev_sum, verdict=rev_v, reason=rev_r))
+            else:
+                c_opts = make_case_opts(role != 'primary')
+                c_sum, c_v, c_r = score(blocks, checked, c_opts)
+                cases_out[cid] = dict(role=role, verdict=c_v, reason=c_r, **c_sum)
+                if c_v == 'CONFIRMED_REGRESSION':
+                    has_exit1 = True
+                    blocking.append(cid)
+                elif c_v != 'PASS':
+                    has_exit3 = True
+                    blocking.append(cid)
+        except Mismatch as exc:
+            has_exit1 = True
+            blocking.append(cid)
+            if role == 'aa':
+                aa_all_pass = False
+            cases_out[cid] = dict(role=role, verdict='PARITY_MISMATCH', reason=str(exc))
+        except (ValueError, OSError, OverflowError) as exc:
+            has_exit2 = True
+            blocking.append(cid)
+            if role == 'aa':
+                aa_all_pass = False
+            cases_out[cid] = dict(role=role, verdict='INVALID', reason=str(exc))
+
+    if has_exit1:
+        rc, verdict, reason = 1, 'REJECT', 'parity mismatch or confirmed A/B regression'
+    elif has_exit2:
+        rc, verdict = 2, 'REJECT'
+        reason = ('unexpected extra files in evidence dir: ' + ','.join(extra_entries)) if extra_entries else 'invalid, missing, stale or malformed suite evidence'
+    elif has_exit3:
+        rc, verdict, reason = 3, 'REJECT', 'inconclusive primary, guard or A/A control'
+    else:
+        rc, verdict = 0, 'ACCEPT'
+        reason = (
+            'all declared relative timing gates passed; A/A not run'
+            if not plan['aa_declared']
+            else 'all predeclared primary, guard and A/A timing gates passed'
+        )
+
+    controls_status = 'NOT_RUN' if not plan['aa_declared'] else ('PASS' if aa_all_pass else 'FAIL')
+    payload = dict(
+        scope='relative_timing_only',
+        verdict=verdict,
+        exit_code=rc,
+        reason=reason,
+        plan_sha256=plan['plan_sha256'],
+        run=plan['run'],
+        original=plan['original'],
+        candidate=plan['candidate'],
+        harness=plan['harness'],
+        policy=dict(
+            blocks=plan['blocks'],
+            alpha=str(plan['alpha']),
+            min_win_pct=str(plan['min_win']),
+            max_regress_pct=str(plan['max_regress']),
+            max_order_gap_pct=str(plan['max_order_gap']),
+        ),
+        expected_ids=[cid for cid, _ in plan['ordered_roles']],
+        controls_status=controls_status,
+        blocking=sorted(blocking),
+        cases=cases_out,
+    )
+    if extra_entries:
+        payload['extra_files'] = extra_entries
+    print(json.dumps(payload, allow_nan=False))
+    return rc
+
+
 def report(out, verdict, reason, as_json):
     rc = {'PASS': 0, 'CONFIRMED_REGRESSION': 1, 'PARITY_MISMATCH': 1, 'INVALID': 2, 'INSUFFICIENT_EVIDENCE': 3}[verdict]
     if as_json:
@@ -283,10 +579,13 @@ def report(out, verdict, reason, as_json):
     return rc
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == '--suite':
+        return run_suite(argv)
     out = {}
     try:
-        a = options()
+        a = options(argv)
         out.update(mode='NATIVE' if a.stdin else 'COLD PROCESS', seed=a.seed)
         if a.stdin:
             blocks, checked = stdin_blocks(sys.stdin, a.parity)
@@ -303,7 +602,7 @@ def main():
         verdict, reason = 'PARITY_MISMATCH', str(exc)
     except (ValueError, OSError, OverflowError) as exc:
         verdict, reason = 'INVALID', str(exc)
-    return report(out, verdict, reason, '--json' in sys.argv[1:])
+    return report(out, verdict, reason, '--json' in argv)
 
 
 if __name__ == '__main__':

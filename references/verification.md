@@ -8,7 +8,7 @@ Pilot native callers and A/A. Freeze baseline, exact candidate, workloads, absol
 
 **Guard the history:** freeze engine, starting state, partition and horizon. For streams compare one contiguous call vs realistic chunks of identical bytes. For JIT/state screen early and late windows on each relevant schedule with matched histories. Count complete operations, not calls. Guard both supported schedules. Sign or margin flip? Separate code warmup from state growth; confirm affected exposures separately in fresh processes, timing inside each child. Never pick the best warmup.
 
-Match inputs within blocks, reset state, batch above clock noise without changing exposure, consume every result. Verify outputs and effects independently; parity isn’t correctness. Check paired absolute savings and resources separately. For tails schedule open-loop arrivals; include queues, drops and timeouts.
+Match inputs within blocks, freeze input bytes outside edited files, reset state, batch above clock noise without changing exposure, consume every result. Verify outputs and effects independently; parity isn’t correctness. Check paired absolute savings and resources separately. For tails schedule open-loop arrivals; include queues, drops and timeouts.
 
 ## Native blocks
 

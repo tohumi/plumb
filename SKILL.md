@@ -3,7 +3,7 @@ name: plumb
 description: Improve runtime, test, build and CI performance without sacrificing behavior or coverage. Measure the caller, remove work, protect competing paths and prune complexity. Hunt stateful bugs or audit dead code on request.
 license: MIT
 metadata:
-  version: "6.5.0"
+  version: "6.5.1"
 ---
 
 # Plumb — remove work, not obligations

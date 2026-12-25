@@ -1,4 +1,4 @@
-# Plumb v6.2.0
+# Plumb v6.3.0
 
 A coding-agent skill for runtime, test, build and CI performance, invariant-directed bug hunting and dead-code audits.
 
@@ -8,7 +8,7 @@ npx skills add tohumi/plumb
 
 Or point your agent at [SKILL.md](SKILL.md). Arguments are prompts:
 
-- `/plumb` — freeze the caller workload and guards, remove work, confirm the exact patch. For CI, prove equivalent checks before changing the job graph.
+- `/plumb` — freeze the caller workload and guards, remove work, confirm the exact patch (with an optional [blind challenge](references/verification.md#blind-challenge) on high-risk or disputed changes). For CI, prove equivalent checks before changing the job graph.
 - `/plumb cost` — [challenge a layer](references/multipliers.md#layer-ablation) against a direct path. Simplicity breaks ties only among eligible alternatives.
 - `/plumb bug` or `/plumb stress` — [target and validate risky transitions](references/bug-hunting.md).
 - `/plumb prune` — [prove unreachability](references/prune.md). Audit by default.

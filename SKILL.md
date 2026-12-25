@@ -3,7 +3,7 @@ name: plumb
 description: Improve runtime, test, build and CI performance without sacrificing behavior or coverage. Measure the caller, remove work, protect competing paths and prune complexity. Hunt stateful bugs or audit dead code on request.
 license: MIT
 metadata:
-  version: "6.2.0"
+  version: "6.3.0"
 ---
 
 # Plumb — remove work, not obligations
@@ -17,9 +17,11 @@ Audit requests never authorize edits. `/plumb` arguments are prompts, not shell 
 
 ## 1. Freeze the decision
 
-Preserve the exact starting state, including user changes, in isolated scratch. Record revision, inputs, environment and unchanged upstream checks on the original. Start at the **public operation** or event-to-required-check gate, not a leaf.
+Preserve the exact starting state, including user changes, in a unique scratch directory (`mktemp -d /tmp/plumb-XXXXXX`, never a fixed `/tmp` path). Record revision, inputs, environment and unchanged upstream checks on the original. Start at the **public operation** or event-to-required-check gate, not a leaf.
 
 Before editing, freeze the primary workload, metric, meaningful **absolute and relative** saving, resource ceilings and guard margins. For **each changed operation**, cover ordinary alternatives and the complement of every fast path: e.g. long plain ASCII as well as colored replay, tiny/bypass, adverse, cold/miss and write paths where relevant. Don't average away a loss. Separate ordinary traffic from synthetic attacks.
+
+For silent state, compatibility, CI-gate or trust risks, use a [blind challenge](references/verification.md#blind-challenge) before editing when available. Share obligations, not your plan. Otherwise prewrite the strongest disproof and label the isolation achieved.
 
 Set an exploration time/tool-cost budget; reserve the final third for correctness and fresh confirmation. Stop searching at the first of: goal and guards met, no plausible remaining cut worth the absolute minimum, two consecutive unproductive probes, or budget reached. Budget expiry never waives a gate.
 
@@ -45,6 +47,6 @@ Probe the riskiest affected transition with an independent expected result, incl
 
 ## 6. Confirm the exact submission
 
-Lock the final patch and [confirmation plan](references/verification.md). Compare against the original on fresh data, separately for the primary and each guard. Run the unchanged checks again. For CI require remote gate evidence and unchanged obligations; local projections aren't wins. Missing, failed or inconclusive evidence blocks the claim. Revert only your losing changes or return a verified no-op; never retry until green.
+Lock the exact submission and [confirmation plan](references/verification.md). For high risk or disputed evidence, have a fresh verifier challenge the diff and raw results, not your rationale ([blind challenge](references/verification.md#blind-challenge)). Resolve by witness or frozen rule, never opinion. Confirm the exact final patch against the original on fresh data, separately for the primary and each guard. Run the unchanged checks again. For CI require remote gate evidence and unchanged obligations; local projections aren't wins. Missing, failed or inconclusive evidence blocks the claim. Revert only your losing changes or return a verified no-op; never retry until green.
 
 Report work removed, COST decisions, absolute and relative results with bounds, guard outcomes, correctness evidence/gaps, diff stats and phase time/calls/charges when available. Retain reproducible commands, seeds, hashes and raw evidence outside production. Delete disposable builds and harnesses.

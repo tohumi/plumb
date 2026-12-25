@@ -31,7 +31,7 @@ Repeat for each guard with its own data and `--guard --max-regress 5`. If piping
 - For sorted `R` and one-based ranks take the largest `k` with `sum(comb(N,i), i=0..k-1) <= alpha * 2^N`. Lower and upper are `sqrt(R[k])` and `sqrt(R[N-k+1])`, **separate one-sided** bounds. Given independent blocks with a common population median, coverage is at least one minus that binomial tail; no symmetry needed. Correlated iterations in one process aren't independent replicates. If process variation dominates, use independent process-level blocks. No filter can infer independence or honest randomization from text.
 - At N=8, α=.05, k=2: 7/8 must strictly clear the margin (96.484375% one-sided coverage floor). Power is only 50.3% if each block clears it with probability .8, before order checks. N=4 has no finite bound at this α. Choose N from pilot noise and the smallest useful effect.
 - For fractional saving `p` or tolerated increase `g`, require lower **strictly above** `1/(1-p)` or `1/(1+g)` respectively. Upper strictly below `1/(1+g)` indicates regression in either mode. Compare squared ratios and binomial tails exactly; ties stay in N and favor neither side. `margin_counts` uses the selected goal, not 1×. JSON thresholds and α are rational strings; displayed estimates and endpoints are approximate.
-- **Order veto:** both orders must occur, both order medians must clear the same strict decision boundary, and `100*(larger/smaller - 1)` must not exceed `--max-order-gap` (default 5%). Otherwise withhold the verdict. This is a conservative diagnostic, not proof of no bias. Sparse splits or suspicious A/A results warrant investigation, not seed selection.
+- **Order veto:** both orders must occur and both order medians must clear the same strict decision boundary. If `100*(larger/smaller - 1)` exceeds `--max-order-gap` (default 5%), withhold the verdict unless even penalizing the weaker order by the full observed order gap (`min_order / (max_order / min_order) > target`, or `max_order * (max_order / min_order) < reg` for regression, checked with exact rationals) still strictly clears the margin. This prevents small relative jitter on 10×–20× wins or severe regressions from masking a clear result while still blocking borderline/guard order contamination. Sparse splits or suspicious A/A results still warrant investigation, not seed selection.
 
 ## Fresh processes
 
@@ -56,3 +56,20 @@ Apply the [pipeline proof gate](multipliers.md#pipeline-proof-gate). Combine wor
 A precedence-only longest path ignores scarce runners, concurrency groups, `max-parallel`, stragglers and contention. Recompute the schedule after each cut. Two parallel 4-minute builds plus 6-minute tests finish in 10 minutes; sharing a build behind a 2-minute transfer barrier takes 12. For caches include validation, transfer and save in `hit_rate*hit_cost + (1-hit_rate)*miss_cost`, then assess gate impact.
 
 Interleave matched source snapshots on comparable remote runners. Record OS/image, event, attempt and cache state; separate cold, warm, incremental, docs-only and full builds. Report successful gate latency alongside queue time, first actionable failure, retries, flakes, cancellations, runner-minutes and charges. Never discard censored runs silently. Local stage measurements are projections, not remote wins.
+
+## Blind challenge
+
+Use two bounded verifier contacts for high-risk changes (CI gates, trust/release boundaries, persistent/parser/concurrent state, new caches/indexes), post-only for a concrete dispute or post-COST guard risk, and none for routine narrow work. Reserve confirmation budget first; cap verifier spend at ≤20% of budget. Builder owns design and edits; verifier owns challenges, never design or style preferences. Use fresh isolated contexts when the host supports delegation; never call a transcript-watching critic blind.
+
+- **Before edits (P0):** pass only the neutral request, frozen original, public obligations and gates (`C`) — never the Builder's plan, bottleneck guess or chat history. Ask for up to three executable probes (`O`) with source, expected observation, reachability and mutant sensitivity. Settle missing public obligations before editing; withhold concrete cases from the Builder when the host enforces isolation.
+- **At lock (P1):** in a fresh context, inspect the full diff **before** results (`E`). Replay P0 and the strongest independent counterexample on original and candidate; audit raw blocks, omissions, A/A controls and actual CI obligations. Return one evidence-backed disposition (`V`) per disputed claim with no finding quota: `REFUTED` (reproducible legal witness or derivation → reject affected change/claim), `UNSUPPORTED` (missing/invalid required check → withhold), `NOT_FALSIFIED` (no extra objection; never overrides a failed gate), `LEAD` (unproved concern → nonblocking).
+- **Stop:** at most one bounded repair or evidence-based rebuttal, no debate. Any changed byte invalidates old results and requires fresh confirmation on the exact submission. Report the actual isolation achieved (`sealed`, `preblind/open`, `post-only`, `same-model`, or `self-check` when prewriting your own disproof alone).
+
+Minimal handoff records (plain text in scratch or task payload; empty arrays explicit):
+
+```text
+C  contract_id | original_ref | request_scope | allowed_deltas | obligations | gates | budget
+O  contract_id | oracle_ref | probes[id,obligation,setup_trigger,expected,replay_ref,baseline,sensitivity] | exposure
+E  contract_id | candidate_ref | full_diff_ref | harness_env_ref | selection_log_ref | raw_refs | claims
+V  contract_id | candidate_ref | mode | findings[target,status,source,witness_ref,expected,observed] | untested | cost_time
+```

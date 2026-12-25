@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plumb 6.2.0 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
+"""Plumb 6.3.0 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
 
 Confirmation requires --blocks N --parity. A is original, B candidate.
 Exit 0 PASS, 1 regression/parity mismatch, 2 invalid, 3 insufficient.
@@ -243,18 +243,25 @@ def score(blocks, checked, a):
         out[order.lower() + '_blocks'] = len(orders[order])
         out[order.lower() + '_speedup_x'] = root4(by_order[order]) if order in by_order else None
 
+    gap_ok = gap is not None and gap <= (1 + a.max_order_gap / 100)**4
     if a.blocks is None or not a.parity or not checked:
         reason = 'exploratory only: confirmation requires --blocks N --parity'
     elif not k:
         reason = 'no finite sign bound for this block count and alpha'
     elif gap is None:
         reason = 'missing order'
-    elif gap > (1 + a.max_order_gap / 100)**4:
-        reason = 'order median gap exceeds limit'
-    elif hi < reg**2 and high < reg**4:
-        return out, 'CONFIRMED_REGRESSION', 'upper bound and both orders below regression margin'
-    elif lo > margin and low > margin**2:
-        return out, 'PASS', 'lower bound and both orders clear the margin'
+    elif hi < reg**2 and high < reg**4 and (gap_ok or high**2 < low * reg**4):
+        return out, 'CONFIRMED_REGRESSION', (
+            'upper bound and both orders below regression margin'
+            if gap_ok else 'upper bound and order-gap-penalized ceiling below regression margin'
+        )
+    elif lo > margin and low > margin**2 and (gap_ok or low**2 > high * margin**2):
+        return out, 'PASS', (
+            'lower bound and both orders clear the margin'
+            if gap_ok else 'lower bound and order-gap-penalized floor clear the margin'
+        )
+    elif not gap_ok:
+        reason = 'order median gap exceeds limit and could flip the margin'
     else:
         reason = 'bound or order median does not clear a strict decision margin'
     return out, 'INSUFFICIENT_EVIDENCE', reason

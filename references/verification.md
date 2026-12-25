@@ -1,68 +1,58 @@
-# Honest Native Verification & Counterfactuals (v6.1)
+# Verification: estimate first, confirm once
 
-Own the native measurement loop in Go, JS/TS, Python, or Rust — pipe randomized `ABBA / BAAB` blocks straight into [`scripts/plumb-ab.py`](../scripts/plumb-ab.py) for exact statistical inference without JSON manifests or IPC boilerplate.
+## Freeze the experiment
 
----
+Pilot realistic workloads and A/A controls to diagnose noise, order effects and sample size. Freeze the candidate, baseline, operations, shapes, absolute saving, relative margins, order tolerance, block count, independent unit and analysis **before fresh data**. Don't pool shapes, append until green, reroll schedules or select the best confirmation. One primary **and all** fixed guards must pass; searching for any winner is a different multiple-testing problem.
 
-## 1. Using `scripts/plumb-ab.py` (Zero-Dependency UNIX Filter)
+Use the native runtime, identical inputs within each block, reset state, warm the JIT symmetrically, batch above clock noise and consume every result. Compare types, values, errors, effects, order and post-failure state independently. A digest checks agreement, not correctness. Record paired absolute savings and resource use separately; neither is gated by the ratio filter. For service tails use scheduled open-loop arrivals and include queueing, drops and timeouts, not a closed-loop median.
 
-### Mode A: Native In-Process Pipe (`--stdin`, Recommended)
-Your native benchmark owns JIT warmup, inner-loop batching (≥ 5–20 ms per slot), identical inputs across slots, state reset, and independent fair-coin randomization of `ABBA` vs `BAAB`. Emit **one complete randomized block per line** (`ns/op`, positive finite) with optional `:digest` parity per slot:
+## Native blocks
+
+Randomize each block independently by fair coin. A = original, B = candidate. Emit execution-order **ns/op** and a deterministic digest of consumed results for every slot, e.g.:
 
 ```text
 ABBA 1032:7af2 511:7af2 507:7af2 1028:7af2
-BAAB 508:7af2 1037:7af2 1029:7af2 515:7af2
+BAAB 508:98cc 1037:98cc 1029:98cc 515:98cc
 ```
 
-Pipe directly into `plumb-ab.py`:
-```sh
-# Primary workload (requires 5%+ latency reduction at exact one-sided alpha=0.05)
-node bench.mjs primary | tee /tmp/primary.blocks | python3 <skill_dir>/scripts/plumb-ab.py --stdin --blocks 8 --min-win 5
+Use the [filter](../scripts/plumb-ab.py) after the producer succeeds. Example Bash, with `PLUMB` the installed skill and `EVIDENCE` a fresh private directory; persist the plan, raw blocks, commands and seeds there. Use the **same predeclared count** in the harness and filter:
 
-# Guard workload (tiny / adverse: requires lower bound > 1 / 1.05, NOT > 0.95!)
-node bench.mjs tiny    | python3 <skill_dir>/scripts/plumb-ab.py --stdin --blocks 8 --guard --max-regress 5
+```bash
+node bench.mjs primary 8 > "$EVIDENCE/primary.blocks" &&
+  python3 "$PLUMB/scripts/plumb-ab.py" --stdin --blocks 8 --parity --min-win 5 --json < "$EVIDENCE/primary.blocks"
 ```
 
-- **Why raw `A 100` / `B 80` streams are rejected:** unpaired streams cannot separate treatment from warmup, thermal drift, or cache carryover, and grouping them afterward does not retroactively randomize them.
-- **Exact math:** for block $b$, $D_b = \frac{1}{2} \sum_{j=1}^4 (\mathbb{1}[A_j]-\mathbb{1}[B_j]) \ln t_j$. Sorting $D_{(1)} \le \dots \le D_{(n)}$, `plumb-ab.py` computes the exact binomial sign-test index $k = \max\{j : \sum_{i=0}^{j-1}\binom{n}{i}/2^n \le \alpha\}$. At $n=8, \alpha=0.05$, $k=2 \Rightarrow \exp(D_{(2)})$ is the exact **96.48% one-sided lower bound** for the common median speedup (zero symmetry assumption!).
-- **Exit codes:** `0` = `PASS`, `1` = `CONFIRMED_REGRESSION` / `PARITY_MISMATCH`, `2` = `INVALID`, `3` = `INSUFFICIENT_EVIDENCE`.
-- **Order-bias check:** `plumb-ab.py` prints `ABBA` and `BAAB` medians separately — large disagreement signals carryover or GC/cache contamination.
+Repeat for each guard with its own data and `--guard --max-regress 5`. If piping, require every stage's exit status. Tokens: positive decimal times `1e-32..1e32`, digest `[A-Za-z0-9_.+-]{1,128}`, all four equal per block. Use full result hashes in practice. Blank lines and whitespace-separated `#` comments are ignored. Don't concatenate unrelated sessions or reorder raw samples.
 
-### Mode B: Cold-Process 1-Liner & CI/Build Pipelines
-For CLIs, compilers, build scripts, or cold-start tests (explicitly labeled `COLD PROCESS`, never confused with in-process steady state):
-```sh
-python3 <skill_dir>/scripts/plumb-ab.py "./bin_orig input" "./bin_new input" --blocks 8 --parity
+## Decision contract
+
+- **Both `--blocks N` and `--parity` are required for confirmation.** Otherwise timings are exploratory. Counts 1–10000; default α=.05. Predeclare finite decimal margins in percent. `--json` emits one object including `verdict` and `reason`, even on errors. Exit 0 = PASS; 1 = PARITY_MISMATCH or CONFIRMED_REGRESSION; 2 = INVALID; 3 = INSUFFICIENT_EVIDENCE. Only 0 passes a timing gate.
+- Per block compute `R = A1*A2/(B1*B2)` (squared speedup). Report `S = exp(median(log(R)/2))` and `100*(1/S-1)` latency change, not a ratio of pooled slot medians. Negative change means faster. ABBA/BAAB cancels linear position drift **in log time**, not cache priming, curvature or process effects.
+- For sorted `R` and one-based ranks take the largest `k` with `sum(comb(N,i), i=0..k-1) <= alpha * 2^N`. Lower and upper are `sqrt(R[k])` and `sqrt(R[N-k+1])`, **separate one-sided** bounds. Given independent blocks with a common population median, coverage is at least one minus that binomial tail; no symmetry needed. Correlated iterations in one process aren't independent replicates. If process variation dominates, use independent process-level blocks. No filter can infer independence or honest randomization from text.
+- At N=8, α=.05, k=2: 7/8 must strictly clear the margin (96.484375% one-sided coverage floor). Power is only 50.3% if each block clears it with probability .8, before order checks. N=4 has no finite bound at this α. Choose N from pilot noise and the smallest useful effect.
+- For fractional saving `p` or tolerated increase `g`, require lower **strictly above** `1/(1-p)` or `1/(1+g)` respectively. Upper strictly below `1/(1+g)` indicates regression in either mode. Compare squared ratios and binomial tails exactly; ties stay in N and favor neither side. `margin_counts` uses the selected goal, not 1×. JSON thresholds and α are rational strings; displayed estimates and endpoints are approximate.
+- **Order veto:** both orders must occur, both order medians must clear the same strict decision boundary, and `100*(larger/smaller - 1)` must not exceed `--max-order-gap` (default 5%). Otherwise withhold the verdict. This is a conservative diagnostic, not proof of no bias. Sparse splits or suspicious A/A results warrant investigation, not seed selection.
+
+## Fresh processes
+
+```bash
+python3 "$PLUMB/scripts/plumb-ab.py" './before-wrapper' './after-wrapper' --blocks 8 --parity --timeout 60
 ```
-For **multi-minute CI workflows** where 8 remote ABBA blocks are impractical:
-1. Extract real baseline job & step durations from CI logs (`gh run view <id> --json jobs`) and compute the **critical-path wall time** (`max` across parallel jobs, `sum` along the longest serial chain).
-2. Benchmark every locally runnable hot stage (`test`, `typecheck`, `build`, `package`) using `plumb-ab.py` cold-process mode (`--blocks 4`–`8`, checking output/artifact parity!).
-3. Verify on **both cold-cache and warm-cache** paths that zero test cases, typechecks, security/secret checks, or packaging assertions were silently skipped or weakened, and that required status checks still fire on path-filtered PRs.
 
----
+Two POSIX-quoted argv strings, **no shell**. Each trusted wrapper runs in a fresh empty working directory; use absolute input paths. Propagate child failures, wait for all work, keep logs separate and emit a nonempty deterministic result or artifact manifest on stdout (≤1 MiB). Stdin and stderr go to null. Capture is timed, SHA-256 comparison is not. Exclude expensive validation from the timing via a separate parity study when it changes the operation; don't certify silent, unverified output. Timeout defaults to 300 s per slot. Supervise descendants in the wrapper, especially on Windows.
 
-## 2. Executable Counterfactuals (Before Building General Machinery)
+Fresh process ≠ cold caches. Use equivalent per-arm snapshots for cold, warm and incremental states; isolate dependency stores, build trees and daemons. Default zero warmup pairs; requested warmups also check parity. Save the generated seed; `--seed` is for replay, not shopping. Eight blocks cost 32 launches plus two per warmup pair.
 
-### A. Sham + 2×2 Factorial Counterfactual
-Before committing to a rewrite of Stage $X$ or Stage $Y$, run a disposable counterfactual on **real ordinary inputs**:
-- **`O`:** untouched pipeline.
-- **`S00` (Sham):** identical hook/plumbing as replay, still computes real $X$ and $Y$. Verify `S00 − O` is negligible before trusting attribution!
-- **`R10` / `R01` / `R11`:** replay recorded output for $X$, $Y$, and BOTH together (keeping downstream output consumption intact!).
-- Within each block: $G_X = T(S_{00})-T(R_{10})$, $G_Y = T(S_{00})-T(R_{01})$, $G_{XY} = T(S_{00})-T(R_{11})$, interaction **$I = G_{XY} - G_X - G_Y$**.
-- **Target budget check:** if residual $T(R) > T_{10}$, that cut alone cannot achieve 10× — widen scope or cut an interacting bundle together (e.g., parallel 100 ms + 98 ms branches show $G_X=2, G_Y=0$, but $G_{XY}=90, I=+88\text{ ms}$!).
+## Counterfactuals
 
-### B. 2-Axis Mixed Finite Difference ($H_{NK}$, 4 Lines Inside Your Native Harness)
-On deterministic work counters (visits, comparisons, copied bytes, SQL calls) over 4 corners $(N_0,K_0), (N_0,K_1), (N_1,K_0), (N_1,K_1)$ with $K \le N$:
-```python
-H = (W11 - W10 - W01 + W00) / ((N1 - N0) * (K1 - K0))
-```
-- Cancels arbitrary additive $f(N)+g(K)$ main effects.
-- **Honest interpretation:** nonzero $H$ proves an **interaction** between axes over that rectangle — it does **not** alone prove exact $O(NK)$ ($N^2K$, $NK^2$, or thresholds also give nonzero $H$). Always repeat across rectangles and compare `H_work` against `H_useful_output`.
+Measure untouched `O` and sham `S` (real work with replay plumbing). Randomize replicated conditions, preserve downstream consumption and quantify `S-O` and replay overhead. For suspected interactions replay X, Y and both: paired elapsed gains `Gx=S-Rx`, `Gy=S-Ry`, `Gxy=S-Rxy`, interaction `Gxy-Gx-Gy`. Use times, not ratios. Residual time estimates this intervention, not an attainable speed or a mathematical lower bound.
 
----
+For controlled work counters at four corners with `N0 < N1` and `K0 < K1 <= N0`, compute `(W11-W10-W01+W00)/((N1-N0)*(K1-K0))`. Additive main effects cancel. Nonzero means interaction here, not waste or proof of `O(NK)`; zero doesn't prove separability. Repeat on other rectangles and compare required output.
 
-## 3. Discipline & Scope Boundaries
+## Remote CI
 
-- **Separate ordinary workloads from synthetic DoS fixes:** never claim a 500× speedup on a crafted bomb as an ordinary-workload win.
-- **Predeclare block count (`--blocks 8`):** never append blocks until a noisy result turns green; use fresh confirmation data after selecting the final candidate.
-- **Open-loop vs. closed-loop:** closed-loop loops hide queueing tails (Coordinated Omission). Scope single-caller latency explicitly; use open-loop arrivals for p95/p99 service SLOs.
-- **Memory & allocations:** use native alloc profilers (`-benchmem`, `pprof -alloc_objects`, `tracemalloc`, heap snapshots) — never rely on cumulative `RUSAGE_CHILDREN` RSS.
+Apply the [pipeline proof gate](multipliers.md#pipeline-proof-gate). Combine workflow definitions, runner capacity and real job/step timestamps (`gh run view <id> --json jobs`). For each matrix cell/job, `ready = max(release, predecessor finishes)`, `finish = ready + queue/wait + elapsed`. Include approvals, setup, transfers and post-actions once. Measure **last required conclusion on the evaluated SHA minus event time** across workflows, per run, then summarize; don't combine marginal percentiles.
+
+A precedence-only longest path ignores scarce runners, concurrency groups, `max-parallel`, stragglers and contention. Recompute the schedule after each cut. Two parallel 4-minute builds plus 6-minute tests finish in 10 minutes; sharing a build behind a 2-minute transfer barrier takes 12. For caches include validation, transfer and save in `hit_rate*hit_cost + (1-hit_rate)*miss_cost`, then assess gate impact.
+
+Interleave matched source snapshots on comparable remote runners. Record OS/image, event, attempt and cache state; separate cold, warm, incremental, docs-only and full builds. Report successful gate latency alongside queue time, first actionable failure, retries, flakes, cancellations, runner-minutes and charges. Never discard censored runs silently. Local stage measurements are projections, not remote wins.

@@ -1,133 +1,39 @@
-# Structural Performance Multipliers & Language Traps (v6.1)
+# Finding removable work
 
-Use this playbook during **Steps 2–4** of `/plumb` to turn cosmetic +15% tweaks into **2×–10× structural wins** without breaking observable behavior.
+Measure the integrated caller before and after. Record counts and bytes as well as elapsed time; profile separately from confirmation. A flat CPU profile does not diagnose the cause.
 
----
+## Native starting points
 
-## 0. Fast Native Profiling Recipes (First 60 Seconds)
+| Stack | Target a representative operation |
+| --- | --- |
+| Go | `go test -run '^$' -bench '^BenchmarkParse$' -benchmem -cpuprofile cpu.out -memprofile mem.out ./parser` (substitute **one** package/benchmark); `go tool pprof -top -cum cpu.out`, `go tool pprof -top -alloc_objects mem.out`. Inspect escapes with `go build -gcflags=-m`. |
+| JS / TS | `node --cpu-prof bench.mjs`, `node --heap-prof bench.mjs`; check JIT/deopts separately with `--trace-deopt`. A heap-used delta isn't allocation volume. |
+| Python | `python3 -m cProfile -s cumtime bench.py`; compare `tottime`; `tracemalloc` snapshots describe surviving traced allocations, not all churn. |
+| Rust / C / C++ | Profile optimized builds with symbols via `perf record -g` / `samply`; inspect allocation stacks via `dhat` / `heaptrack`. Don't time instrumented builds as production. |
+| SQL | `EXPLAIN (ANALYZE, BUFFERS)` **executes** the query: use a disposable snapshot. Count calls, rows visited, reads, spills and materialization. |
 
-Always profile realistic caller workloads AND inspect allocations before editing:
+## Runtime patterns
 
-| Stack | CPU Profile | Allocation / Escape Profile | Special Weapon |
-| --- | --- | --- | --- |
-| **Go** | `go test -bench=. -benchmem -cpuprofile=cpu.out ./... && go tool pprof -top -cum cpu.out` | `go test -bench=. -benchmem -memprofile=mem.out ./... && go tool pprof -top -alloc_objects mem.out` | `go build -gcflags=-m` (heap escapes!), `go test -race ./...` |
-| **JS / TS / V8** | `node --cpu-prof --cpu-prof-dir=/tmp/prof bench.mjs` | `node --heap-prof bench.mjs` or `process.memoryUsage().heapUsed` | `node --trace-deopt` (megamorphic/deopt traps!) |
-| **Python** | `python3 -m cProfile -s tottime bench.py \| head -35` (and `-s cumtime`) | `tracemalloc` (surviving traced blocks; run in fresh process!) | `dis.dis(fn)` (bytecode/attribute lookup tax) |
-| **Rust** | `cargo bench` + `samply record -- target/release/bin` | `dhat` crate / `/usr/bin/time -l` (macOS) | `cargo clippy -- -W clippy::perf`, `cargo miri test` |
-| **C / C++** | `sample <pid> 3` (macOS) / `perf record -g && perf report` (Linux) | `heaptrack` / `valgrind --tool=massif` / ASan+UBSan | `-fsanitize=thread` |
-| **SQL / PG** | `EXPLAIN (ANALYZE, BUFFERS) <query>` (disposable snapshot only!) | Check `Seq Scan`, `Rows Removed by Filter`, `shared read`, `External Merge` | `pg_stat_statements` (`calls × mean_exec_time`) |
-| **CI / Build / Test** | `gh run view <id> --json jobs` (step wall times & critical path!), `tsc --extendedDiagnostics`, `cargo build --timings` | `go test -json` / `pytest --durations=25` / test-file timings; count duplicate installs & rebuilds | Compare `max(parallel jobs)` vs `sum(steps)` — only cuts on the **critical path** shrink CI wall time! |
+- **Repeated passes:** record feature presence while already visiting inputs. Skip only if absence proves the pass has no effects; update flags when earlier passes create features. Fuse passes only if read/write order and intermediate observations permit it.
+- **Dispatch and scanning:** use a cursor, bulk plain runs and a first-byte candidate set with a full fallback. Check Unicode, malformed input and boundary semantics. JS sticky regexes change anchoring and `lastIndex`, not internal backtracking. Isolate re-entrant state. Benchmark long plain input as well as dense matches.
+- **Representation:** remove intermediate generic trees or formatting; try typed spans, flat backing stores, pre-sizing or geometric growth. Preserve nil vs empty, ownership, aliasing, overflow and lifetime. A tiny view can pin a huge buffer. JS getters, proxies, subclasses and sparse arrays make read order observable; prototype checks aren't proof.
+- **Multiplicative work:** sweep `N, 2N, 4N, 8N`, then vary state size and touched subset independently. Count rescans vs required output; use [controlled rectangles](verification.md#counterfactuals). Try a per-frame failed-search index or one lookup table per batch; measure the crossover, including construction and tiny cases.
+- **Boundary tax:** batch DB/HTTP/IPC or worker dispatch by shared setup. Preserve result ordering, missing values, isolation, cancellation and partial-failure behavior. Verify skewed batches don't strand a slow worker.
 
-> **Never trust a leaf profile alone.** If the hottest function is only 15% of total time (flat profile across 10 functions), **zoom UP** to the caller/pipeline: flat profiles are the #1 signature of **Pass Multiplication**, **Allocation Obesity**, or **Per-Element Dispatch Tax**!
+## Layer ablation
 
----
+Bypass the cache, worker pool, index or abstraction at the caller. Compare with a competent direct path across realistic sizes, hit rates, writes, misses and contention. Include setup, invalidation, queueing, GC and peak/retained memory. Bound entries **and** bytes; key every output dimension including tenant, permissions, locale and options. Prefer deleting a layer that creates the defects it has to repair, **only if** [COST and final confirmation](../SKILL.md#4-cost-eligibility-before-simplicity) still pass.
 
-## 1. Pass Multiplication → Presence-Gate Skipping & Pass Fusion
+## Pipeline proof gate
 
-**Symptom:** A parser, formatter, linter, compiler, or ETL pipeline runs 5–25 sequential passes over the same token list / AST / records, and 70–90% of passes scan every item only to find 0 matches.
+Before editing, freeze `event + evaluated SHA | required check/source | OS/arch/runtime | test IDs and assertions | artifacts | trust level`. Map script chains and the actual `needs`/matrix graph, including reusable workflows. Apply the [closed-world rule](prune.md) to every proposed deletion. Unknown consumers or equivalence gaps mean **keep the work**.
 
-**How to get 2×–5×:**
-1. **Presence Bitmask / Kind-Set Gate ($O(1)$ skip):** while building the token list / AST / batch (you already visit every item once!), set a bitmask or `seen` flags for rare constructs (`CASE`, `:=`, `::`, comments, brackets, escapes, overrides, quotes). Before running pass $P$, check `if (mask & PASS_P_BITS) == 0 { continue }` — **0 traversal cost for absent features!**
-2. **Pass Fusion:** merge 3–6 adjacent passes that read the same array into a single switch/dispatch loop (cuts cache misses, iterator/generator overhead, and intermediate array allocations).
-3. **Avoid Re-Scanning Unchanged Subtrees:** maintain dirty flags or bottom-up flags instead of walking the entire tree top-down on every rewrite.
+1. **Statuses:** distinguish a filtered workflow (required check can stay pending) from a skipped job (can count as success). Preserve stable unique required names and expected source across ruleset migrations. Include `merge_group` when queued. A required aggregator must run after failures (`if: always()`), depend directly on each obligation or verified sub-gate and explicitly reject missing, failed, canceled or unexpected skips. Check the expected matrix cells, not just a green parent. Audit `continue-on-error`, `fail-fast` and default success conditions. Never let the candidate decide its own coverage unchecked.
+2. **Scope:** affected-only requires complete event-specific base/head history and transitive consumers. PR and push diffs differ; path lists can truncate. Include deletions, renames, shared config, workflows, lockfiles, generators and toolchains. Ambiguity → full run. Prove behavior on docs-only, mixed, large-diff, fork and merge-queue events.
+3. **Platform and setup:** collapse a duplicate only after proving equivalent inputs, effects and outputs. Check case, line endings, paths, permissions, symlinks, optional dependencies, native loading and shell differences. Install hooks may generate types/assets. Never omit a platform contract or skip lifecycle scripts based on a job label.
+4. **Parallelism:** compare executed test-ID **multisets per configuration**, skip/xfail status, coverage merge and assertions. Reject missing or empty shards. Balance by duration, cap nested workers and isolate ports, state and temp paths. Require bounded readiness, explicit child waits, exit propagation and cleanup. Bash `pipefail` doesn't supervise background children or PowerShell native exits.
+5. **Artifacts:** build once only for compatible consumers. Bind artifact identity to trusted producer, SHA, target and configuration. Verify contents, executable modes, hidden files, signatures, native loading and installed-package smoke after transfer. ZIP can strip modes. Compare the clean generated tree including staged and untracked files, not just `git diff`.
+6. **Caches:** separate dependency downloads from executable outputs. Include relevant source/generated inputs, patches, flags, location, compiler/SDK, OS, arch, ABI and lockfile. Reject missing key inputs (`hashFiles` can be empty); a prefix restore is not an exact hit. Verify cold miss, exact hit, stale/partial restore and invalidation. Never cache credentials or indiscriminate tool homes.
+7. **Trust and cancellation:** keep tokens minimal, isolate fork PRs, pin trusted actions and never execute untrusted PR code or artifacts in privileged follow-ups. Scope concurrency by workflow and PR/ref; cancel only superseded, interruptible work, never signing/publishing. Test cleanup and the next clean run.
 
-**Trap:** Pass B may depend on structures created by Pass A (e.g. grouping parentheses before grouping `AS` aliases). Preserve exact pass ordering semantics and update presence flags when an earlier pass mutates tokens!
-
----
-
-## 2. Per-Element Dispatch & Regex Tax → Jump Tables & Cursor Scanning
-
-**Symptom:** A tokenizer, lexer, router, or line parser runs 8–15 `RegExp.exec()` / `re.match()` calls or `src = src.slice(n)` copies on every token/character.
-
-**How to get 2×–8×:**
-1. **First-Byte / `charCode` Jump Table:** inspect `b = src.charCodeAt(pos)` (or `src[pos]`):
-   - Plain ASCII letters/digits/whitespace often CANNOT trigger 80% of grammar rules (blockquotes, HTML tags, fences, lists, headings, escapes, delimiters). Jump straight to the 1–2 legal rules!
-   - Replace per-char loops with **bulk run scanning** (`indexOf`, `strings.IndexByte`, 256-byte ASCII lookup table `[256]uint8` or `Uint8Array(256)`).
-2. **Index Cursor `(src, pos)` Instead of `src.slice()`:** slicing strings/buffers on every token creates thousands of slice headers (and breaks V8/regex optimizations). Use sticky regex `/.../y` with `re.lastIndex = pos`, or direct byte-index scanning!
-3. **Fast-Path Plain Text + Lazy Regex Fallback:** for strings/tables/labels/escapes with no backslash/quote/special char (`!s.includes('\\')`, `bytes.IndexByte(b, '\\') < 0`), skip the regex/char-by-char unescaper completely!
-4. **Hoist & Linearize Regexes:** never compile inside loops; replace nested-quantifier backtracking regexes `(a+)+` with linear scans or sticky/index checks.
-
-**Traps:**
-- JS sticky `/y` and global `/g` regexes mutate `.lastIndex` — always set `re.lastIndex = pos` immediately before calling `.exec()`/`.test()`, and never share across re-entrant calls without saving/restoring!
-- Verify exact Unicode vs ASCII semantics: `\s` in JS includes NBSP (`\u00a0`), BOM (`\ufeff`), line/paragraph separators; UTF-8 multi-byte chars in Go/Rust; case folding (`ß`, `İ`).
-
----
-
-## 3. Representation & Allocation Obesity → Flattening, Arenas & Zero-Copy
-
-**Symptom:** `pprof -alloc_objects` / `tracemalloc` / heap profile shows hundreds or thousands of small objects, throwaway slices, intermediate `map[string]any` trees, or per-item strings allocated per call.
-
-**How to get 2×–5×:**
-1. **Eliminate Intermediate Generic Representations:** if a decoder builds `tokens → generic AST/map[string]any → reflect into struct`, bypass or compress the middle representation (decode directly from flat token/span stream, or avoid allocating `MetaData`/key-path `[]string` copies when unneeded).
-2. **Flat Arenas / Parallel Slices (SoA):** instead of allocating 500 tiny `[]string` key paths or linked AST nodes individually, append into one pre-sized backing slice and store `(offset, len)` spans!
-3. **Reuse Scratch Buffers & Pre-Size Outputs:** `make([]T, 0, est)`, `strings.Builder` with `Grow`, `Vec::with_capacity`, amortized doubling `Buffer` (never `Buffer.concat([rem, chunk])` per chunk!).
-4. **Kill Hidden Heap Escapes (Go) & Intermediate Chains (JS/Python):**
-   - Go: run `go build -gcflags=-m` on hot packages! Avoid `fmt.Sprintf`, `interface{}`/`any` boxing, closures capturing loop vars, `strings.Split` (use `strings.Cut` / `IndexByte`).
-   - JS/TS: fuse `.map().filter().reduce()` chains into one `for (let i = 0; i < n; i++)` loop; keep object shapes monomorphic (same property init order, avoid `delete obj.prop`).
-   - Python: use `__slots__` on high-volume data objects; avoid creating throwaway wrapper lists/generators in tight loops; bind hot methods/globals to local variables (`_append = out.append`); push bulk work into C built-ins (`str.translate`, `"".join`, `re.finditer`, `bisect`, `set`).
-
-**Traps:**
-- **Go:** `nil` slice vs empty `[]T{}` marshals differently in JSON (`null` vs `[]`); returning a sub-slice of a giant buffer pins the entire buffer in RAM; 2-index sub-slice `append` aliases parent backing array!
-- **JS/TS:** NEVER return a shared mutable buffer/object or mutate caller-owned inputs! Guard fast-paths against subclasses (`obj.constructor === Expected` or `Object.getPrototypeOf(obj) === Expected.prototype`) and `Proxy`/getter read order!
-
----
-
-## 4. Hidden Quadratic & Multiplicative Work ($O(N^2)$, $O(N \cdot K)$)
-
-**Symptom:** Normal tiny benchmarks look fine, OR a single-axis sweep looks linear, while realistic larger inputs or adversarial patterns explode.
-
-**Check BOTH:**
-- **1-axis scaling:** `N, 2N, 4N, 8N` on lists, strings, nesting, unmatched delimiters, chunked streams.
-- **2-axis scaling ($N \times K$):** hold one axis fixed and vary total state $N$ × affected/changed subset $K$ (`messages × subscribers`, `chunks × line_length`, `parents × lookups`, `openers × closers`, `dirty_items × total_index`).
-
-**Structural fixes:**
-- Unmatched delimiter/opener rescans (parsers/Markdown/SQL): precompute a single-pass closer/hopeless-position table per frame (lazy-allocated ONLY after the first failed scan so normal inputs pay 0 overhead!).
-- Repeated buffer/string concat on streams: doubling-capacity buffer + length cursor (turns $O(N^2)$ `Buffer.concat` into $O(N)$!).
-- Linear lookup inside loop (`.includes`, `.indexOf`, `x in list`, `slices.Contains`): build `Set`/`Map` once outside the loop — **with a small-$N$ linear fast path (`n <= 8`)** so tiny inputs never regress!
-- N+1 DB / HTTP / IPC: batch (`WHERE id = ANY($1)` / `IN` / `JOIN` / DataLoader) preserving exact ordering, null/missing semantics, and transaction isolation.
-
----
-
-## 5. Reflection, Formatting & Boundary Tax
-
-**Symptom:** `reflect.Value`, `encoding/json`, `fmt.Sprintf`, `Object.entries`/spread, `copy.deepcopy`, or C/JS/DB crossings dominate inner loops.
-
-**Structural fixes:**
-- **Cache per-type plans:** compute struct field maps / tag lookups / encoders once per `reflect.Type` (into `sync.Map`), never re-inspect struct tags or call `strings.EqualFold` over all fields on every key!
-- **Specialize hot types:** direct type-switch for `string`, `int64`, `float64`, `bool`, `map[string]any` before falling back to generic `reflect`.
-- **Replace formatting/cloning:** `strconv.AppendInt`/`AppendFloat` over `fmt.Sprintf`; targeted shallow field copy over `JSON.parse(JSON.stringify)` / `copy.deepcopy`.
-
----
-
-## 6. CI, Build & Test Pipelines (Critical-Path Multiplication)
-
-**Symptom:** PRs wait 10–30 minutes for CI even on tiny diffs, or local builds/tests re-execute identical compilation, typechecking, native addon builds, and setup over and over.
-
-**How to get 2×–10× on CI & build wall time without weakening a single check:**
-1. **Kill Duplicate Work Inside & Across Jobs:**
-   - Audit script chains (`test` → `typecheck` → `build` → `package`): packaging scripts frequently re-run `typecheck`, codegen, native helper builds, and bundling a 2nd or 3rd time inside the exact same job! Build once, pass immutable build outputs/artifacts (or expose a `--skip-build` / `package:only` step after an explicit `build` step).
-   - **Never run OS-agnostic checks 3× across OS matrices:** run lint, typecheck, secret audits, and pure unit tests once on fast/cheap Linux; keep macOS/Windows runners focused strictly on OS-specific contracts, native helpers, signing/packaging, and platform smoke tests.
-   - **Skip native `postinstall` rebuilds in jobs that never touch native addons:** use `--ignore-scripts` (or separate setup) for pure lint/JS/docs/sub-package jobs instead of compiling C++/Rust/node-pty from source on every runner.
-   - Add `concurrency: { group: ..., cancel-in-progress: true }` on PR workflows so superseded pushes stop burning runner minutes.
-2. **Collapse the Critical-Path DAG (Serial → Parallel):**
-   - Map `max(parallel jobs)` and `sum(serial steps)` from real CI run logs — optimizing a 30s side job saves **0 seconds** of PR wait time!
-   - Split monolithic `verify` jobs into fast parallel lanes (e.g. `typecheck+lint`, `unit tests`, `build+package → smoke`) so failures surface in 1–2 min instead of after a 12-min installer build.
-   - Parallelize independent loops inside steps (cross-target `go vet`, independent workspace builds, test sharding/worker pools instead of spawning one fresh runtime per test file).
-3. **Cache Expensive Immutable Setup (Content-Addressed):**
-   - Cache lockfile-pinned dependency trees, native compiled addons (keyed by **OS + arch + runtime/Electron ABI + lockfile hash**!), Go/Rust/Python build caches (`GOCACHE`, `CARGO_HOME`/`sccache`, venv wheels), Playwright browsers, Android SDKs, and `tsc --incremental` (`tsbuildinfo`).
-   - Prefer fast pre-packaged binaries or container layers over running `apt-get update` / `sdkmanager` / `pip install` cold on every run.
-
-**CI Traps (Never trade correctness or security for speed!):**
-- **Branch-protection deadlock:** path-filtering an entire required job leaves PRs stuck forever in `Waiting for status`. Keep the required job/aggregator always running and skip only internal expensive steps when untouched paths guarantee equivalence.
-- **Stale cache / ABI poisoning:** omitting OS, arch, Node/Electron/compiler version, or patch files from a cache key silently serves broken binaries or hides clean-build failures. Always test a cold-cache run and preserve `git diff --exit-code` / checksum / determinism assertions.
-- **Silent-pass smoke & security regressions:** never drop `set -euo pipefail`, secret audits, native-helper enforcement flags, or fork-PR isolation (`pull_request` vs `pull_request_target`) to shave seconds.
-
----
-
-## 7. COST Subtraction & Layer Ablation (`/plumb cost`)
-
-Before adding — or when auditing — any cache, secondary index, worker pool, or abstraction:
-1. **Test deleting/bypassing it first** against the integrated caller path (including setup, invalidation, lock contention, GC, and peak RSS).
-2. **COST rule:** a parallel/sharded/cached design MUST beat a competent single-threaded direct implementation across realistic hit rates, write ratios, and sizes `N`.
-3. **Self-inflicted defect red flag:** if invalidation bugs, stale-read workarounds, or leak guards exist *only* because of an optimization layer, delete the layer instead of patching it.
-4. **If a layer genuinely pays off:** prefer bounded low-contention caches (FIFO / S3-FIFO over lock-heavy LRU), include ALL output dimensions in keys (tenant/auth/locale/options), cap both entries and bytes, and verify break-even across the crossover axis.
+Run [negative probes](bug-hunting.md#pipeline-probes) in isolated nonpublishing runs and [measure the remote gate](verification.md#remote-ci). A faster green icon without equivalent obligations is a failure.

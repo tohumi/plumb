@@ -1,68 +1,28 @@
-# Invariant-Directed Native Bug Hunting (v6.1)
+# Invariant-directed bug hunting
 
-Use this playbook for `/plumb bug`, `/plumb stress`, or **Step 5** of `/plumb`. A million random inputs that never reach the broken state prove nothing — target the exact transitions where **implementation assumptions can temporarily become false**, validate your oracle on a planted fault, and execute natively inside the repo's language.
+For `/plumb bug`, `/plumb stress` or an explicit combined request. Rank by production reachability, consequence and silent-failure risk. Bound CPU, memory, time and side effects. Never inject faults into the user's checkout, live services, signing or publishing.
 
----
+## Choose a transition
 
-## 1. Extract High-Risk Invariants First
+Write `setup → trigger → observer → independent oracle`. Use the native runtime. Select experiments that can falsify a specific contract, not a target input count.
 
-Before writing any fuzzer, scan the target operation for state transitions where invariants can temporarily break (shared mutable buffers, cached tokenizers/indexes, chunk reassembly, error/cancel cleanup, generation swaps, spec edge cases) and rank by **production reachability × consequence × silent-failure risk**.
-
-For every selected invariant, specify:
-```text
-SETUP → TRIGGER → OBSERVER → INDEPENDENT ORACLE
-```
-
----
-
-## 2. Targeted High-Yield Native Experiments
-
-Run directly inside the repo's native runtime (`go test -fuzz/-race`, `node`, `pytest`/`hypothesis`, `cargo miri`, clang `-fsanitize=fuzzer,address,undefined,thread`):
-
-| Failure Class | High-Yield Native Experiment |
+| Risk | Probe |
 | --- | --- |
-| **Re-entrancy** | Pause an outer operation inside each supported user callback/hook/extension. Invoke a nested operation with conflicting options — including a **throwing callback**. Verify outer output, callback trace, AND subsequent fresh calls against the contract. |
-| **Chunk / Stream Corruption** | Partition inputs right at state transitions: mid-UTF-8 multibyte, mid-escape (`\x1b[`), mid-delimiter, buffer-growth boundary, `maxLineBytes` boundary, EOF. **Append a valid sentinel record after the boundary** to catch silent drop or framing desync! |
-| **State Desync** | Exhaust or fuzz short operation sequences (`insert`, `update`, `delete`, **delete-last**, `double-delete`, `clear`, `bulkLoad`) over **2–3 keys**. After **EVERY** step compare **ALL public views** (reverse indexes, counts, iteration order) against a dead-simple rebuilding model. |
-| **GC Retention** | Keep the **newest generation explicitly live** via an observable read; repeatedly replace connected entities (`A→B→A→B`) at constant logical cardinality; inspect post-GC retaining paths (`pprof`/`tracemalloc`/heap snapshot). Release the newest root as a control. *(Cycles alone aren't leaks in tracing GCs — find the surviving root holding old generations!)* |
-| **Algorithmic / DoS Blowup** | Build grammar-derived near-matches with **absent**, **valid-late**, and **almost-valid** closers (e.g. `*a `×N+`b*`, `:=` without `;`, 8 MB line in 8 KB chunks). Count rescanned bytes/comparisons separately from required output. *(>3.2× growth on doubling is a strong lead, not automatic proof — check output growth and thresholds.)* |
-| **Spec Divergence** | Extract individual normative rules from the repo's spec/docs. Generate paired inputs differing in **one rule dimension** and compare typed values (`bool != int`, `-0.0 != +0.0`, `nil != []`), error positions, and acceptance against an independent reference. |
-| **Concurrency** | Run native race/UB detectors (`go test -race`, TSan, `cargo miri`) AND force legal interleavings at `read → invalidate → publish` with **native barriers/channels** (never bare `sleep`). Check observable histories (including pending writes!) against legal sequential outcomes. |
-| **CI / Build / Release** | Test **cold-cache vs warm-cache** clean builds, path-filtered PRs (verify required checks never deadlock), fork-PR permissions/secrets isolation, stale tracked/generated artifacts (`git diff --exit-code`), and fail-loud behavior when a required toolchain, native binary, or background smoke step crashes (`set -euo pipefail`, no silent `|| true` fallback). |
+| Re-entrancy | Pause inside a supported callback. Nest a call with conflicting options, including a throw. Compare outer output, trace and subsequent calls. |
+| Streaming | Split mid-UTF-8, escape, delimiter, growth/limit boundary and EOF. Append a valid sentinel where allowed; check framing, truncation and recovery. |
+| State desync | Explore 2–3 keys with insert, update, delete-last, double-delete, clear and bulk load. After every step compare **all** public views and ordering to a rebuilding model. |
+| Retention | Keep the newest root observably live while replacing generations at fixed cardinality. Inspect post-GC retaining paths; release that root as control. Cycles or allocation stacks alone don't prove retention. |
+| Algorithmic blowup | Generate absent, valid-late and almost-valid closers; vary length and nesting independently. Count comparisons/rescans beyond required output. A timing ratio isn't a complexity proof. |
+| Spec rules | Vary one rule per pair. Check acceptance, errors and positions against an independent reference. Compare explicit types and floating sign bits: ordinary equality can merge booleans with integers or signed zeros. |
+| Concurrency | Force legal `read → invalidate → publish` interleavings with barriers, not sleeps. Check pending operations, real-time precedence and the promised consistency model. Use native race/UB tools; run Clang ASan/UBSan and TSan in **separate builds**. |
 
----
+## Pipeline probes
 
-## 3. Universal Post-Failure Probe (Highest-ROI 5 Lines)
+Use the [frozen obligation matrix](multipliers.md#pipeline-proof-gate). On a disposable, unprivileged, nonpublishing workflow, fail one required shard, omit another, remove a native helper, crash a background smoke process and force timeout/cancellation. Verify the **required gate** cannot go green, not just that a step failed. Exercise legitimate skips and fork permissions without secrets. Change a cache input, restore stale outputs and compare a cold rebuild; inspect the next normal run for leaked state. Report untested events explicitly.
 
-Many severe production bugs return the *correct* error — **the next normal call is where the silent corruption surfaces!** Run this on every stateful parser, cache, pool, reader, or store:
+## Validate and minimize
 
-```text
-1. establish valid state
-2. perform unusual operation / interruption / rejection / throwing callback
-3. observe immediate result (must match contract)
-4. perform known-good ordinary operation
-5. compare ALL promised state & outputs against an independent fresh model
-```
-
----
-
-## 4. Validate Every Oracle Before Trusting Green Results
-
-Never "mentally check" an oracle:
-1. Verify your harness **actually reaches** the suspected state transition (log/assert transition hit count > 0!).
-2. On a **disposable copy** (never the user's checkout), inject the corresponding plausible defect (skip invalidation, drop sentinel, clobber shared field, flip boundary `<` to `<=`).
-3. **Require the oracle to catch it.** If it stays green, fix the oracle before trusting any negative result.
-4. Restore the original, mutate inputs/histories/interruption points while **preserving reachability** of the target transition, and shrink any failure preserving the **exact violated invariant**.
-5. Replay the minimized witness **twice from clean state** and ship a focused native regression test (red before fix, green after fix).
-
----
-
-## 5. Required Invariant Evidence Table
-
-Replace vanity counts ("ran 1M inputs") with this compact table in your report, explicitly listing untested high-risk transitions:
-
-```text
-Invariant | transition reached | oracle validated | result | minimized witness
-```
-
-A million executions that never entered the relevant state count as **zero coverage** of that hypothesis.
+1. Instrument a transition hit. On a disposable copy inject a plausible fault (miss invalidation, drop sentinel, clobber shared state, flip a boundary). Require the oracle to detect **that fault**. A surviving mutant invalidates that negative result; a killed one does not prove completeness.
+2. Restore the original. Mutate histories while preserving reachability. On stateful paths always probe `valid state → interruption/rejection → immediate result → known-good operation → compare all promised state to a fresh model`.
+3. Shrink the witness without changing the violated invariant. Replay deterministic failures twice from clean state; for races retain the forced schedule and report reproducibility. If authorized, fix the root cause and add a native contract test that fails before and passes after.
+4. Report `invariant | reached | oracle validated | result | minimized witness`, plus untested high-risk transitions. Separate existing bugs from optimization regressions.

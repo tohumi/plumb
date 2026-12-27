@@ -1,4 +1,4 @@
-# Plumb v7.2.0
+# Plumb v7.3.0
 
 A coding-agent skill for runtime, memory, test, build and CI performance, invariant-directed bug hunting and dead-code audits.
 
@@ -24,7 +24,15 @@ Memory works with telemetry off and Python's standard library alone. Python symb
 
 ## Optional local history
 
-History is off by default. To opt in, set `PLUMB_TELEMETRY_DIR` to a private absolute directory outside your repository and evidence directories in the environment that runs Plumb. For example, run `export PLUMB_TELEMETRY_DIR="$HOME/.local/state/plumb"` before starting the agent. Unset it to stop recording. The skill sends nothing. A user can review the counts and choose to share them manually.
+History is off by default. To opt in, set `PLUMB_TELEMETRY_DIR` to a private absolute directory outside your repository and evidence directories in the environment that runs Plumb. For example, run `export PLUMB_TELEMETRY_DIR="$HOME/.local/state/plumb"` before starting the agent. Unset it to stop recording. Local history alone never sends anything. The share preview stays offline.
+
+## Optional aggregate sharing
+
+**Off by default.** Ask `/plumb report` to enable or disable voluntary sharing. With [separate consent](references/report.md#voluntary-sharing) and the default private history path above, every eight new events send one 41-byte HTTPS packet to `metrics.tohumi.com`. It contains a protocol version, release line and counts of verdicts and modes. No identifier, source, project data, exact speedup or prior history is included.
+
+Cloudflare processes the connection IP and timing. The Worker could access the IP but does not read or store it. The [collector](analytics/README.md) stores daily totals, pruned to 90 days on each successful batch. Small groups may be distinctive. For full network privacy, leave sharing off.
+
+See the [delivery plan](ROADMAP.md) for release checks and upcoming evaluation work.
 
 ## Evidence
 

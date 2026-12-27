@@ -1,4 +1,4 @@
-"""Render local Plumb history as Markdown. Nothing is uploaded."""
+"""Render local Plumb history as Markdown. Reports never transmit data."""
 
 import argparse
 from collections import Counter
@@ -11,12 +11,13 @@ import re
 import stat
 import sys
 
-VERSION = '7.2.0'
+VERSION = '7.3.0'
 DIRECTORY = 'PLUMB_TELEMETRY_DIR'
 MODES = ('performance', 'cost', 'bug', 'stress', 'prune')
 SINGLE = ('PASS', 'CONFIRMED_REGRESSION', 'PARITY_MISMATCH', 'INSUFFICIENT_EVIDENCE')
 OUTCOMES = {'primary': SINGLE, 'guard': SINGLE, 'suite': ('ACCEPT', 'REJECT')}
 MAX_LINE = 512
+SHARING_STATE = 'sharing-v1.sqlite'
 
 
 def history_path():
@@ -90,6 +91,12 @@ def append_event(path, source, mode, **metrics):
     with open_history(path, append=True) as stream:
         if stream.write(data) != len(data):
             raise OSError('Short history write.')
+    if (path.parent / SHARING_STATE).exists():
+        try:
+            from plumb_usage import count_event
+            count_event(path.parent, source, mode, row.get('verdict'))
+        except ImportError:
+            print('Optional usage sharing is unavailable.', file=sys.stderr)
 
 
 def record_measurement(mode, verdict, speedup_x=None):
@@ -183,6 +190,15 @@ def main():
         if args.mark:
             append_event(path, 'agent', args.mark)
             return 0
+        if not args.share:
+            enabled = False
+            if (path.parent / SHARING_STATE).exists():
+                try:
+                    from plumb_usage import sharing_enabled
+                    enabled = sharing_enabled(path.parent)
+                except ImportError:
+                    print('Optional usage sharing is unavailable.', file=sys.stderr)
+            print('Usage sharing · ' + ('on · metrics.tohumi.com' if enabled else 'off') + '\n')
         try:
             stream = open_history(path, append=False)
         except FileNotFoundError:

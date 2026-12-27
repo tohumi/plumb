@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Plumb · Usage</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f7f2;color:#1b2e29;font:15px system-ui,sans-serif}
+main{max-width:1050px;margin:auto;padding:4vw 5vw}header,section,.bar,.axis{display:flex;justify-content:space-between;align-items:center;gap:12px}
+header{padding-bottom:18px;border-bottom:2px solid}b{font-size:20px}small,.axis,footer{font-size:12px;color:#52655f}
+h1{font-size:clamp(30px,5vw,54px);letter-spacing:-.05em;margin:28px 0 5px}h2{font-size:17px;margin:0}
+select{padding:8px 12px;border:1px solid #bfcac6;border-radius:6px;background:white;color:inherit}
+section{align-items:stretch;margin:22px 0}article{flex:1;min-width:0;background:white;border:1px solid #dbe0db;padding:22px;border-radius:12px}
+strong{display:block;font-size:42px;font-variant-numeric:tabular-nums}#plot{display:flex;gap:2px;height:140px;border-bottom:1px solid #ced9d5;margin:12px 0}
+#plot div{flex:1;display:flex;flex-direction:column-reverse;justify-content:flex-start;background:#f5f7f6}
+i{display:block;background:#107864}i.mark{background:#966117}.bar{border-top:1px solid #edf0ee;padding:7px 0;font-size:13px}
+.bar span{overflow-wrap:anywhere}footer{line-height:1.6;margin-top:20px}#empty{font-size:14px;color:#52655f}
+@media(max-width:640px){section{flex-direction:column}article{padding:16px}#plot{gap:1px}}
+</style>
+<main>
+<header><b>Plumb / RELEASE_LINE</b><small>PRIVATE SNAPSHOT · UTC</small></header>
+<h1>Usage by receipt date</h1>
+<div class="axis"><span id="date"></span><select id="range" aria-label="Period"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option></select></div>
+<section><article><h2 style="color:#107864">Measurements</h2><strong id="measured"></strong><small>Automatic timing decisions</small></article>
+<article><h2 style="color:#966117">Agent marks</h2><strong id="marked"></strong><small>Self-reported tasks</small></article></section>
+<article><h2>Daily counts</h2><p id="empty">No participant batches in this period. Synthetic checks are excluded.</p><div id="plot"></div><div class="axis"><span id="start"></span><span id="end"></span></div></article>
+<section><article id="checks"></article><article id="modes"></article></section>
+<footer>Voluntary submissions in groups of eight. Repeat runs count again. Counts may be missing or fabricated. Each column stacks measurements (green) and agent marks (ochre). These figures cannot measure unique users, adoption or quality.</footer>
+</main>
+<script>
+const data = /*DATA*/, labels = /*LABELS*/;
+const el = id => document.getElementById(id);
+const sum = a => a.reduce((s,x)=>s+x,0);
+function render(){
+ const rows = Object.entries(data).slice(-Number(el('range').value));
+ const days = rows.map(([day,a])=>[day,sum(a.slice(0,10)),sum(a.slice(10))]);
+ const peak = Math.max(1,...days.map(([,a,b])=>a+b));
+ const total = labels.map((_,i)=>sum(rows.map(([,a])=>a[i])));
+ el('measured').textContent=sum(total.slice(0,10));
+ el('marked').textContent=sum(total.slice(10));
+ el('empty').hidden=sum(total)>0;
+ el('start').textContent=days[0][0];
+ el('end').textContent=days.at(-1)[0];
+ el('date').textContent='Through '+days.at(-1)[0];
+ el('plot').replaceChildren();
+ for(const [day,a,b] of days){
+   const bar=document.createElement('div');
+   bar.title=day+' · '+a+' measurements · '+b+' marks';
+   for(const count of [a,b]){const item=document.createElement('i');item.style.height=(count/peak*100)+'%';bar.append(item)}
+   bar.lastChild.className='mark';el('plot').append(bar)
+ }
+ el('checks').innerHTML='<h2>Checks and outcomes</h2>';
+ el('modes').innerHTML='<h2>Modes</h2>';
+ labels.forEach((name,i)=>{
+   const row=document.createElement('div');row.className='bar';
+   const text=document.createElement('span');text.textContent=name.replace('agent.','').replace('.',' / ').replaceAll('_',' ').toLowerCase();
+   row.append(text,String(total[i]));el(i<10?'checks':'modes').append(row)
+ });
+}
+el('range').onchange=render;render();
+</script></html>

@@ -626,6 +626,108 @@ class LocalReportTests(unittest.TestCase):
         self.assertEqual(self.history.read_text(), "unchanged")
 
 
+class SharingTests(unittest.TestCase):
+    def setUp(self):
+        import plumb_usage
+        import plumb_report
+        self.usage = plumb_usage
+        self.report = plumb_report
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.directory = self.home / ".local/state/plumb"
+        env = patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                         PLUMB_TELEMETRY_DIR=str(self.directory))
+        env.start()
+        self.addCleanup(env.stop)
+        transport = patch("plumb_usage.http.client.HTTPSConnection")
+        self.connection = transport.start()
+        self.addCleanup(transport.stop)
+        self.client = self.connection.return_value
+        self.client.getresponse.return_value.status = 204
+
+    def mark(self, count=1):
+        for _ in range(count):
+            self.report.append_event(self.report.history_path(), "agent", "bug")
+
+    def test_no_backfill_and_fixed_wire_format(self):
+        self.mark(16)
+        self.connection.assert_not_called()
+        self.assertFalse((self.directory / self.usage.STATE).exists())
+        self.usage.set_sharing(True)
+        self.report.record_measurement("primary", "PASS", 123.456789)
+        self.mark(6)
+        self.connection.assert_not_called()
+        self.mark()
+        self.assertEqual(self.connection.call_args.args, ("metrics.tohumi.com",))
+        self.assertTrue(self.connection.call_args.kwargs["context"].check_hostname)
+        self.client.request.assert_called_once_with(
+            "POST", "/v1/counts", body=b'[1,"7.3",[1,0,0,0,0,0,0,0,0,0,0,0,7,0,0]]',
+            headers={"Content-Type": "application/json"})
+        self.assertEqual(len(self.report.history_path().read_text().splitlines()), 24)
+        self.assertTrue(self.usage.sharing_enabled(self.directory))
+
+    def test_withdrawal_discards_pending_counts_and_reports_stay_offline(self):
+        from contextlib import redirect_stdout
+        import io
+        self.usage.set_sharing(True)
+        self.mark(7)
+        for args in ([], ["--share"]):
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["report", *args]), redirect_stdout(out):
+                self.assertEqual(self.report.main(), 0)
+            self.assertEqual("metrics.tohumi.com" in out.getvalue(), not args)
+        self.usage.set_sharing(False)
+        self.mark(8)
+        self.usage.set_sharing(True)
+        self.mark()
+        self.connection.assert_not_called()
+        self.assertFalse(self.usage.sharing_enabled(self.home))
+        with patch.dict(os.environ, PLUMB_TELEMETRY_DIR=str(self.home)):
+            with self.assertRaises(ValueError):
+                self.usage.set_sharing(True)
+
+    def test_offline_failure_no_redirect_or_retry(self):
+        from contextlib import redirect_stderr
+        import io
+        self.usage.set_sharing(True)
+        self.client.getresponse.return_value.status = 307
+        with redirect_stderr(io.StringIO()):
+            self.mark(8)
+            self.client.request.assert_called_once()
+            self.client.request.side_effect = TimeoutError()
+            for _ in range(9):
+                self.report.record_measurement("suite", "REJECT")
+        self.assertEqual(self.client.request.call_count, 2)
+        self.assertEqual(len(self.report.history_path().read_text().splitlines()), 17)
+
+    def test_parallel_marks_use_complete_batches(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.usage.set_sharing(True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(self.mark, [4] * 8))
+        self.assertEqual(self.client.request.call_count, 4)
+        for call in self.client.request.call_args_list:
+            self.assertEqual(json.loads(call.kwargs["body"])[2][12], 8)
+
+    def test_unreadable_and_linked_consent_fail_closed(self):
+        from contextlib import redirect_stderr
+        import io
+        self.usage.set_sharing(True)
+        state = self.directory / self.usage.STATE
+        original = state.rename(self.home / "old")
+        state.symlink_to(original)
+        with redirect_stderr(io.StringIO()):
+            self.mark(8)
+            self.assertFalse(self.usage.sharing_enabled(self.directory))
+            state.rename(self.home / "link")
+            state.write_bytes(b"unreadable")
+            state.chmod(0o600)
+            self.mark(8)
+        self.assertFalse(self.usage.sharing_enabled(self.directory))
+        self.connection.assert_not_called()
+
+
 class ProjectMemoryTests(unittest.TestCase):
     def setUp(self):
         from plumb_memory import ProjectMemory

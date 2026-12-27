@@ -17,6 +17,15 @@ Write `setup → trigger → observer → independent oracle`. Use the native ru
 | Path parity | Drive identical or adjacent inputs through fast, SIMD, fallback and clipped paths and compare exact outputs or boundary invariants; uniform-path controls miss cross-path divergence. |
 | Concurrency | Force legal `read → invalidate → publish` interleavings with barriers, not sleeps. Check pending operations, real-time precedence and the promised consistency model. Use native race/UB tools; run Clang ASan/UBSan and TSan in **separate builds**. |
 
+## Streaming buffer ownership
+
+Keep the returned buffers alive. Compare their bytes with an independent snapshot after each operation. In this [NDJSON example](https://github.com/tohumi/plumb/issues/1), push the prefix `"p"`, then a mutable buffer containing `"x\nz\n"`. Both readers return `["px", "z"]`. Replay from scratch for each check.
+
+- **Reader reuse.** Push `"next"` and then `" line\n"` without touching the input. Both readers preserve the earlier lines.
+- **Caller reuse.** Overwrite the input’s `z` with `Y` after return, without another push. The second line stays `"z"` on the baseline and becomes `"Y"` on the candidate. Omit the prefix as a control and both show `"Y"`.
+
+Check the promised buffer lifetime and whether a caller reuses input while retaining output. A view can be intentional.
+
 ## Pipeline probes
 
 Use the [frozen obligation matrix](multipliers.md#pipeline-proof-gate). Use only authorized disposable, isolated, nonpublishing runs without sensitive env vars. Verify a missing shard or native helper, a smoke child exiting nonzero, missing completion, timeout and cancellation cannot yield a successful required gate, not just that a step failed. Check permitted skips and the next clean run. Change a cache input, restore stale outputs and compare a cold rebuild; inspect the next normal run for leaked state. Report untested events explicitly.
@@ -27,3 +36,12 @@ Use the [frozen obligation matrix](multipliers.md#pipeline-proof-gate). Use only
 2. Restore the original. Mutate histories while preserving reachability. On stateful paths always probe `valid state → interruption/rejection → immediate result → known-good operation → compare all promised state to a fresh model`.
 3. Shrink the witness without changing the violated invariant. Compile and run drafted checks on a clean baseline before counting any defect. Replay deterministic failures twice from clean state; for races retain the forced schedule and report reproducibility. If authorized, fix the root cause across **all** sibling fast/SIMD/fallback paths and add a native contract test that fails before and passes after.
 4. Separate request, acknowledgment and completion. Tag accepted work; check each terminal outcome, not just totals. Isolate hanging cases. Record `contract | reached state | independent expectation | failing replay | passing neighbor`; distinguish defects, documented limitations and open contract questions, plus untested high-risk transitions. Separate existing bugs from optimization regressions.
+
+## Report each finding
+
+Use `Observation → Reachability → Impact → Merge recommendation` beside each finding. Name the production caller or supported public operation that reaches it, or state the missing precondition. Distinguish confirmed regressions from open contract questions.
+
+| Observation | Reachability | Impact | Merge recommendation |
+| --- | --- | --- | --- |
+| A late subscription survives the next failed delivery only on the candidate. | The supervisor can read buffered stdout after a service stops. | A stale subscriber remains registered. | Block until a test confirms cleanup in this order. |
+| Overwriting the input changes a returned line after a split record. | No known caller overwrites that input while retaining the line. | Consumers expecting a snapshot could read changed bytes. | Clarify the ownership contract. Block if stable snapshots are promised. |

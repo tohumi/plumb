@@ -19,6 +19,18 @@ Hold useful output fixed and vary one axis (`N, 2N, 4N`). Check slope `b1 = log�
 - **Memory as a first-class objective:** freeze metric and phase — allocated bytes/op (churn), high-water RSS/working set across the full process tree (capacity), or live bytes after quiescence over fixed-cardinality replacement cycles (retention). For a memory target prove a useful resource drop plus time non-inferiority; never convert bytes into invented ns.
 - **Bundled edits:** if combined edits reverse a gain, compare original, X, Y and both on the caller (`T11 − T10 − T01 + T00 > 0` indicates extra joint cost). Confirm the final bundle.
 
+## Worked example — NDJSON fragmentation
+
+Use the same 4,096-byte record, including its newline, for every run. Prepare equal chunks before measuring. In the [CanvasTTY comparison](https://github.com/tohumi/plumb/issues/1), count bytes copied inside the reader via `Buffer.concat`, `Buffer.from(Buffer)` and `Buffer.copy`. Verify the full 4,095-byte output on both revisions before comparing counts.
+
+| Chunks | Baseline bytes copied | Candidate bytes copied | Bytes saved |
+| ---: | ---: | ---: | ---: |
+| 1 | 0 | 0 | 0 |
+| 2 | 6,144 | 6,143 | 1 |
+| 128 | 524,256 | 8,159 | 516,097 |
+
+With two chunks the baseline copies 2,048 bytes and then concatenates 4,096. The candidate saves just the newline. At 128 chunks, growing a buffer avoids repeatedly copying the accumulated prefix. Report the saving for heavily fragmented records and keep the one- and two-chunk controls. Elapsed time still needs separate measurement.
+
 ## Native starting points
 
 | Stack | Representative command (isolated scratch build) | Read / distrust |

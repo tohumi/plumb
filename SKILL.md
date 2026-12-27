@@ -3,7 +3,7 @@ name: plumb
 description: Improve runtime, memory, tests, builds and CI without losing behavior or coverage. Measure callers, remove work and protect competing paths. Hunt stateful bugs or audit dead code on request.
 license: MIT
 metadata:
-  version: "7.0.0"
+  version: "7.0.1"
 ---
 
 # Plumb — remove work, not obligations
@@ -45,7 +45,7 @@ Try removal and a competent direct path. Screen each cut vs original and best ch
 
 ## 5. Protect touched invariants
 
-Force one high-loss legal boundary or failure, then an ordinary call. Check values, types, errors, order, effects and state against independent expectations on both trees. Start with native fixtures/options. Stop when the next probe adds no distinct prediction. Explain every difference. Separate unrelated defects; authorized fixes need red-before/green-after tests.
+Force one high-loss legal boundary or failure, then an ordinary call. Check values, types, errors, order, effects and state against independent expectations on both trees. Start with native fixtures/options. Stop when the next probe adds no distinct prediction. Explain every difference. Separate unrelated defects. Authorized fixes need red-before/green-after tests. For each review finding, report [reachability, impact and merge recommendation](references/bug-hunting.md#report-each-finding).
 
 ## 6. Confirm the exact submission
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plumb 7.0.0 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
+"""Plumb 7.0.1 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
 
 Confirmation requires --blocks N --parity (single case) or --suite PLAN.json
 (frozen native speed suite). Use --preflight PLAN.json [--q DECIMAL] before

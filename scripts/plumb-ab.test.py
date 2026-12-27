@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
-"""Self-contained regression suite for scripts/plumb-ab.py (standard library only)."""
+"""Plumb timing, reporting and project memory regression tests (standard library only)."""
+
+from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT = str(Path(__file__).resolve().with_name("plumb-ab.py"))
+REPORT = str(Path(__file__).resolve().with_name("plumb_report.py"))
+
+
+def setUpModule():
+    # Test subprocesses must never enter the user's live report.
+    env = patch.dict(os.environ, PLUMB_TELEMETRY_DIR="", PYTHONDONTWRITEBYTECODE="1")
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 def run_stdin(stdin_text, *flags):
@@ -499,6 +511,428 @@ class PlumbAbTests(unittest.TestCase):
                 rc, d = run_suite(str(plan_path))
                 self.assertEqual((rc, d["verdict"]), (2, "REJECT"))
                 self.assertEqual(d["cases"]["tiny"]["verdict"], "INVALID")
+
+
+class LocalReportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.directory = self.root / "private"
+        self.history = self.directory / "events.jsonl"
+        self.env = dict(os.environ, PLUMB_TELEMETRY_DIR=str(self.directory))
+
+    def invoke(self, *args, script=REPORT, data="", env=None):
+        return subprocess.run([sys.executable, script, *args], env=self.env if env is None else env,
+                              input=data, capture_output=True, text=True, timeout=10)
+
+    def measure(self, data, *flags, env=None):
+        return self.invoke("--stdin", "--parity", "--blocks", "8", "--json", *flags,
+                           script=SCRIPT, data=data, env=env)
+
+    def rows(self):
+        return [json.loads(line) for line in self.history.read_text().splitlines()]
+
+    def test_opt_in_and_read_only_reports(self):
+        self.assertIn("off", self.invoke(env=os.environ).stdout)
+        self.assertNotEqual(self.invoke("--mark", "bug", env=os.environ).returncode, 0)
+        self.assertIn("No recorded", self.invoke().stdout)
+        self.assertFalse(self.directory.exists())
+        data = blocks(1.25, 1.25, digest="private_digest")
+        off = self.measure(data, env=os.environ)
+        self.assertFalse(self.directory.exists())
+        on = self.measure(data)
+        self.assertEqual((off.returncode, off.stdout, off.stderr), (0, on.stdout, on.stderr))
+        event, = self.rows()
+        self.assertEqual(event.keys(), {"schema", "version", "day", "source", "mode", "verdict", "speedup_x"})
+        self.assertEqual((event["source"], event["mode"], event["verdict"]), ("measurement", "primary", "PASS"))
+        self.assertNotIn("private_digest", self.history.read_text())
+        if os.name == "posix":
+            self.assertEqual(self.history.stat().st_mode & 0o777, 0o600)
+        self.assertIn("1.25×", self.invoke().stdout)
+        self.assertEqual(self.invoke("--mark", "bug").returncode, 0)
+        self.assertNotEqual(self.invoke("--mark", "free-text").returncode, 0)
+        shared = self.invoke("--share").stdout
+        self.assertIn("Automatic measurements (1)", shared)
+        self.assertIn("Agent marks (1)", shared)
+        self.assertIn("| bug | 1 |", shared)
+        self.assertNotIn(event["day"], shared)
+        self.assertNotIn("1.25", shared)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_inconclusive_regression_mismatch_and_guard(self):
+        self.assertEqual(self.measure("bad").returncode, 2)
+        self.assertFalse(self.history.exists())
+        self.assertEqual(self.measure(blocks(1, 1), "--guard").returncode, 0)
+        self.assertEqual(self.measure(blocks(1, 1)).returncode, 3)
+        self.assertEqual(self.measure(blocks(.8, .8)).returncode, 1)
+        self.assertEqual(self.measure(blocks(1.25, 1.25).replace(":d", ":other", 1)).returncode, 1)
+        self.assertEqual([r["verdict"] for r in self.rows()],
+                         ["PASS", "INSUFFICIENT_EVIDENCE", "CONFIRMED_REGRESSION", "PARITY_MISMATCH"])
+        self.assertFalse(any("speedup_x" in r for r in self.rows()))
+
+    def test_one_event_per_suite(self):
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        bodies = dict(page=blocks(1.3, 1.3), tiny=blocks(1, 1), wide1000=blocks(1, 1), same_page=blocks(1, 1))
+        plan, _ = write_suite(evidence, base_plan(), bodies)
+        self.assertEqual(self.invoke("--preflight", str(plan), script=SCRIPT).returncode, 0)
+        self.assertFalse(self.history.exists())
+        self.assertEqual(self.invoke("--suite", str(plan), script=SCRIPT).returncode, 0)
+        bodies["tiny"] = blocks(.8, .8)
+        write_suite(evidence, base_plan(), bodies)
+        self.assertEqual(self.invoke("--suite", str(plan), script=SCRIPT).returncode, 1)
+        accepted, rejected = self.rows()
+        self.assertEqual((accepted["mode"], accepted["verdict"], rejected["verdict"]), ("suite", "ACCEPT", "REJECT"))
+        self.assertAlmostEqual(accepted["speedup_x"], 1.3)
+        self.assertNotIn("speedup_x", rejected)
+        for private in ("confirm-001", "tree-B", "wide1000", str(self.root)):
+            self.assertNotIn(private, self.history.read_text())
+
+    def test_reject_malformed_or_unexpected_fields(self):
+        self.invoke("--mark", "cost")
+        row, = self.rows()
+        with self.history.open("ab") as stream:
+            stream.write(b"x" * 4096 + b"\n\xff\n")
+            for extra in ({"mode": "private-name"}, {"other": "private"}, {"schema": 99}, {"day": "0000-00-00"}):
+                stream.write((json.dumps(dict(row, **extra)) + "\n").encode())
+        self.invoke("--mark", "prune")
+        preview = self.invoke("--share")
+        self.assertEqual(preview.returncode, 0)
+        self.assertIn("Agent marks (2)", preview.stdout)
+        self.assertIn("Skipped 6", preview.stdout)
+        self.assertNotIn("private", preview.stdout)
+
+    def test_io_failure_preserves_decision(self):
+        self.directory.write_text("unchanged")
+        result = self.measure(blocks(1.3, 1.3))
+        self.assertEqual((result.returncode, json.loads(result.stdout)["verdict"]), (0, "PASS"))
+        self.assertIn("could not record", result.stderr)
+        self.assertEqual(self.directory.read_text(), "unchanged")
+        self.assertNotEqual(self.invoke().returncode, 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX links and file modes")
+    def test_no_link_following_or_shared_file(self):
+        self.directory.mkdir()
+        target = self.root / "target"
+        target.write_text("unchanged")
+        self.history.symlink_to(target)
+        self.assertNotEqual(self.invoke("--mark", "bug").returncode, 0)
+        self.assertEqual(target.read_text(), "unchanged")
+        self.history.rename(self.root / "saved-link")
+        self.history.write_text("unchanged")
+        self.history.chmod(0o644)
+        self.assertNotEqual(self.invoke("--mark", "bug").returncode, 0)
+        self.assertEqual(self.history.read_text(), "unchanged")
+
+
+class ProjectMemoryTests(unittest.TestCase):
+    def setUp(self):
+        from plumb_memory import ProjectMemory
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.project = self.root / "worktree"
+        self.project.mkdir()
+        self.source = self.project / "cache.py"
+        self.source.write_text("class Cache:\n    def get(self): return 1\n")
+        self.test = self.project / "test.txt"
+        self.test.write_text("check cold callers")
+        self.memory = ProjectMemory(self.project)
+        self.fields = dict(key="cache.cold", decision="Keep the direct path", why="Avoid setup for tiny callers",
+                           rejected="Eager allocation", reconsider_when="The cold workload changes",
+                           anchors={"source": ["cache.py::Cache.get"], "test": ["test.txt"]})
+
+    def save(self, ident="D001", **changes):
+        return self.memory.save_decision(ident, **dict(self.fields, **changes))
+
+    def report(self, *args, telemetry=""):
+        return subprocess.run([sys.executable, "-B", REPORT, *args], cwd=self.project,
+                              env=dict(os.environ, PLUMB_TELEMETRY_DIR=str(telemetry)),
+                              text=True, capture_output=True, check=True).stdout
+
+    def test_opt_in_and_read_only_review(self):
+        self.assertEqual(self.memory.recall(targets=["cache.py"]), "")
+        self.assertEqual(self.memory.summary(), "")
+        self.assertNotIn("Project decisions", self.report())
+        self.assertFalse((self.project / ".plumb").exists())
+        self.save()
+        saved = self.memory.decision("D001")
+        self.assertEqual(saved["status"], "proposed")
+        self.assertNotIn("Keep the direct path", self.memory.recall(topic="eager allocation"))
+        with self.assertRaises(FileExistsError):
+            self.save(approved=True)
+        self.memory.review("D001", status="verified", expected=saved)
+        with self.assertRaises(ValueError):
+            self.memory.review("D001", status="archived", expected=saved)
+        self.assertIn("Keep the direct path", self.memory.recall(topic="eager allocation"))
+        self.assertEqual(self.memory.recall(targets=["other.py"]), "")
+        self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+
+    def test_scope_freshness_is_reversible_and_separate_from_evidence(self):
+        self.save(approved=True)
+        original = self.source.read_text()
+        self.source.write_text("# docs\n" + original + "    def put(self): pass\n")
+        self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+        self.test.write_text("changed caller gate")
+        info = self.memory.inspect("D001")
+        self.assertEqual((info["status"], info["evidence"]), ("verified", "stale"))
+        self.assertIn("changed test test.txt", self.memory.recall(targets=["test.txt"]))
+        self.source.write_text(original.replace("return 1", "return 2"))
+        self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+        self.assertNotIn("Keep the direct path", self.memory.recall(targets=["cache.py"]))
+        self.source.write_text(original)
+        self.test.write_text("check cold callers")
+        self.assertEqual(self.memory.inspect("D001")["changes"], [])
+        self.source.rename(self.project / "renamed.py")
+        self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+        with self.assertRaises(ValueError):
+            self.memory.review("D001", status="verified", expected=self.memory.decision("D001"))
+
+    def test_manual_edits_require_another_review(self):
+        self.save(approved=True)
+        path = self.memory.directory / "D001.md"
+        path.write_text(path.read_text().replace("Keep the direct path", "Drop the direct path"))
+        self.assertEqual(self.memory.inspect("D001")["status"], "disputed")
+        self.assertNotIn("Drop the direct path", self.memory.recall(targets=["cache.py"]))
+        self.memory.review("D001", status="verified", expected=self.memory.decision("D001"))
+        self.assertIn("Drop the direct path", self.memory.recall(targets=["cache.py"]))
+
+    def test_anchor_roles_worktrees_and_unrelated_changes(self):
+        from plumb_memory import ProjectMemory
+
+        roles = ("caller", "config", "contract", "dependency")
+        for role in roles:
+            (self.project / role).write_text("v1")
+        self.save(approved=True, anchors={role: [role] for role in roles})
+        for role in roles:
+            with self.subTest(role=role):
+                path = self.project / role
+                path.write_text("v2")
+                self.assertIn("stale", self.memory.recall(targets=[role]))
+                path.write_text("v1")
+        other = ProjectMemory(self.root)
+        self.assertEqual(other.recall(topic="eager"), "")
+        self.assertEqual(other.summary(), "")
+        with patch("plumb_memory._fingerprint", side_effect=AssertionError):
+            self.assertEqual(self.memory.recall(targets=["irrelevant.rs"]), "")
+
+    def test_disagreements_duplicates_and_retirement(self):
+        self.save(approved=True)
+        self.save("D002", approved=True)
+        self.assertIn("possible duplicates 1", self.memory.summary())
+        self.assertEqual(len(self.memory.matching_ids(topic="allocation")), 1)
+        self.save("D003", decision="Always preallocate", approved=True)
+        self.assertIn("disputed 3", self.memory.summary())
+        hints = self.memory.recall(topic="allocation")
+        self.assertNotIn("Always preallocate", hints)
+        self.assertNotIn("Keep the direct path", hints)
+        for ident, state in [("D001", "archived"), ("D002", "superseded")]:
+            self.memory.review(ident, status=state, expected=self.memory.decision(ident))
+        self.assertEqual(self.memory.matching_ids(topic="allocation"), ["D003"])
+        self.assertIn("Always preallocate", self.memory.recall(topic="allocation"))
+        self.assertEqual(self.memory.decision("D001")["status"], "archived")
+
+    def test_bounded_hints_and_exact_retrieval(self):
+        for i in range(20):
+            self.save(f"D{i:03}", key=f"case {i}", decision="d" * 160, reconsider_when="w" * 600, approved=True)
+        self.test.write_text("different")
+        args = dict(targets=["cache.py::Cache.get"])
+        hints = self.memory.recall(**args)
+        self.assertLessEqual(len(hints), 1200)
+        self.assertEqual(hints.count("[verified"), 3)
+        self.assertIn("17 more matches", hints)
+        self.assertEqual(len(self.memory.matching_ids(**args)), 20)
+        self.assertEqual(self.memory.decision("D010")["reconsider_when"], "w" * 600)
+
+    def test_optional_parser_and_unknown_files(self):
+        path = self.project / "cache.ts"
+        path.write_text("function lookup() { return 1; }")
+        targets = ["cache.ts::lookup", "test.txt::sym"]
+        with patch.dict(os.environ, PATH=""):
+            self.save(approved=True, anchors={"source": targets})
+            self.assertEqual(self.memory.inspect("D001")["file_only"], targets)
+            self.assertIn("file fallback", self.memory.recall(targets=targets))
+            self.assertIn("file fallback 1", self.memory.summary())
+            self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+        path.write_text(path.read_text() + "\nconst unrelated = 1;")
+        with patch("plumb_memory.symbol_hashes", side_effect=AssertionError):
+            self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+        path.rename(self.project / "moved.ts")
+        self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+
+    def test_optional_parser_failures_and_ambiguous_names(self):
+        from plumb_symbols import symbol_hashes
+        item = {"name": "lookup", "range": {"byteOffset": {"start": 0, "end": 3}}}
+        with patch("plumb_symbols.shutil.which", return_value=sys.executable), \
+                patch("plumb_symbols.subprocess.run") as run:
+            for data in (b"bad", b"[]", b"null", b'[{"items":[{}]}]',
+                         json.dumps([{"items": [item, item]}]).encode()):
+                run.return_value.stdout = data
+                self.assertIsNone(symbol_hashes("a.ts", b"abc", False).get("lookup"))
+            run.return_value.stdout = json.dumps([{"items": [item]}]).encode()
+            self.assertEqual(symbol_hashes("a.ts", b"ab", False), {})
+            run.side_effect = subprocess.TimeoutExpired("ast-grep", 4)
+            self.assertEqual(symbol_hashes("a.ts", b"abc", False), {})
+            self.assertEqual(run.call_args.kwargs["input"], b"abc")
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--config") + 1], os.devnull)
+            self.assertNotIn("a.ts", args)
+
+    def test_dual_baseline_across_machines(self):
+        path = self.project / "cache.ts"
+        path.write_text("function lookup() {return 1;}")
+        target = "cache.ts::lookup"
+        with patch("plumb_memory.symbol_hashes", return_value={"lookup": "a" * 64}):
+            self.save(approved=True, anchors={"source": [target]})
+        self.assertEqual(self.memory.decision("D001")["schema"], 2)
+        with patch.dict(os.environ, PATH=""):
+            self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+            path.write_text(path.read_text() + "\nconst other = 1;")
+            self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+        with patch("plumb_memory.symbol_hashes", return_value={"lookup": "a" * 64}):
+            self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+        with patch("plumb_memory.symbol_hashes", return_value={}):
+            self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+        with patch("plumb_memory.symbol_hashes", return_value={"lookup": "b" * 64}):
+            self.assertEqual(self.memory.inspect("D001")["status"], "stale")
+
+    @unittest.skipUnless(shutil.which("ast-grep"), "optional ast-grep integration")
+    def test_multi_language_fingerprints(self):
+        examples = {
+            "sh": "lookup() { echo 1; }",
+            "c": "int lookup() {return 1;}",
+            "cpp": "class Cache {public: int lookup() {return 1;} };",
+            "cs": "class Cache { int lookup() {return 1;} }",
+            "css": ".lookup { opacity: 1; }",
+            "dart": "int lookup() {return 1;}",
+            "ex": "defmodule Cache do\n def lookup(), do: 1\nend",
+            "go": "package demo\nfunc (c *Cache) lookup() int {return 1}\nfunc (b Box) lookup() int {return 0}",
+            "hs": "lookup x = 1",
+            "tf": 'variable "lookup" {default=1}',
+            "html": '<div id="lookup">1</div>',
+            "java": "class Cache { int lookup() {return 1;} }",
+            "js": "function lookup() {return 1;}",
+            "json": '{"lookup":1}',
+            "kt": "fun lookup(): Int {return 1}",
+            "lua": "function lookup() return 1 end",
+            "nix": "{ lookup = 1; }",
+            "php": "<?php function lookup() {return 1;}",
+            "rb": "def lookup\n 1\nend",
+            "rs": "struct Cache; impl Cache {fn lookup(&self) -> i32 {1}}",
+            "scala": "object Cache { def lookup(): Int = 1 }",
+            "sol": "contract Cache { function lookup() public returns(uint) {return 1;} }",
+            "swift": "func lookup() -> Int {return 1}",
+            "tsx": "export function lookup() {return <b>1</b>}",
+            "ts": "export class Cache { lookup() {return 1;} }",
+            "yaml": "lookup: 1",
+            "zig": "pub fn lookup() i32 {return 1;}",
+        }
+        for index, (ext, body) in enumerate(examples.items()):
+            with self.subTest(ext=ext):
+                path = self.project / ("demo." + ext)
+                path.write_text(body)
+                name = "Cache.lookup" if ext in ("cpp", "cs", "go", "java", "rs", "ts") else "lookup"
+                ident = f"D{index:03}"
+                target = path.name + "::" + name
+                self.save(ident, key=ext, approved=True, anchors={"source": [target]})
+                self.assertEqual(self.memory.inspect(ident)["file_only"], [])
+                path.write_text("\n" + body + "\n")
+                self.assertEqual(self.memory.inspect(ident)["status"], "verified")
+                path.write_text(body.replace("1", "2"))
+                self.assertEqual(self.memory.inspect(ident)["status"], "stale")
+
+    @unittest.skipUnless(shutil.which("ast-grep"), "optional ast-grep integration")
+    def test_scoped_siblings_offsets_and_reuse(self):
+        from plumb_symbols import symbol_hashes
+        path = self.project / "cache.ts"
+        source = "const label = '雪'; class Cache { get() {return 1;} put() {} clear() {} }"
+        path.write_text(source)
+        targets = ["cache.ts::Cache.get", "cache.ts::Cache.put"]
+        with patch("plumb_memory.symbol_hashes", wraps=symbol_hashes) as index:
+            self.save(approved=True, anchors={"source": targets})
+            self.assertEqual(index.call_count, 1)
+            self.assertEqual(self.memory.inspect("D001")["file_only"], [])
+            self.assertEqual(index.call_count, 1)
+        path.write_text(source.replace("雪", "ok").replace("clear() {}", "clear() {return 2;}"))
+        self.assertEqual(self.memory.inspect("D001")["status"], "verified")
+        path.write_text(source.replace("get()", "fetch()"))
+        self.assertEqual(self.memory.inspect("D001")["changes"], [("source", targets[0])])
+
+    def test_malformed_and_untrusted_inputs(self):
+        for target in ("../private", "/absolute", "cache.py::missing", "test.txt::a..b", ".git/config"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.save(anchors={"source": [target]})
+        with self.assertRaises(ValueError):
+            self.save("../D001")
+        with self.assertRaises(ValueError):
+            self.save(decision="unsafe\nsecond line")
+        self.save(approved=True)
+        folder = self.memory.directory
+        data = (folder / "D001.md").read_text()
+        for i, bad in enumerate(("x" * 17000, "corrupt", data.replace('"schema":', '"schema": 2, "schema":'),
+                                 data.replace('"verified"', '[]'), data.replace('test.txt', '../test.txt')), 2):
+            (folder / f"D{i:03}.md").write_text(bad.replace("D001", f"D{i:03}"))
+        self.assertIn("5 unreadable", self.memory.recall(topic="allocation"))
+        self.assertIn("verified 1", self.memory.summary())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX links")
+    def test_linked_directories_files_and_fifo(self):
+        from plumb_memory import ProjectMemory
+
+        (self.project / "outside").symlink_to(self.root)
+        (self.project / "linked").symlink_to(self.source)
+        os.mkfifo(self.project / "pipe")
+        for target in ("outside/worktree/cache.py", "linked", "pipe"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.save(anchors={"test": [target]})
+        (self.project / ".plumb").symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            self.save()
+        with self.assertRaises(ValueError):
+            ProjectMemory(self.project)
+        self.assertFalse((self.root / "decisions").exists())
+
+    def test_report_is_private_and_independent(self):
+        self.save(approved=True)
+        path = self.memory.directory / "D001.md"
+        time = path.stat().st_mtime_ns
+        self.assertIn("verified 1", self.report())
+        history = self.root / "history"
+        self.assertIn("Project decisions", self.report(telemetry=history))
+        self.assertNotIn("Project decisions", self.report("--share", telemetry=history))
+        self.assertFalse(history.exists())
+        self.report("--mark", "prune", telemetry=history)
+        self.assertNotIn("Project decisions", self.report("--share", telemetry=history))
+        self.assertNotIn("cache", (history / "events.jsonl").read_text())
+        self.assertEqual(path.stat().st_mtime_ns, time)
+
+    def test_frozen_suite_replay_has_no_telemetry_or_implicit_promotion(self):
+        folder = self.root / "evidence"
+        folder.mkdir()
+        bodies = dict(page=blocks(1.3, 1.3), tiny=blocks(1, 1), wide1000=blocks(1, 1), same_page=blocks(1, 1))
+        plan, _ = write_suite(folder, base_plan(), bodies)
+        history = self.root / "private"
+        with patch.dict(os.environ, PLUMB_TELEMETRY_DIR=str(history)):
+            self.save(plan=plan)
+            self.assertEqual(self.memory.replay("D001", plan),
+                             dict(same_inputs=True, same_results=True, previous="ACCEPT", current="ACCEPT"))
+            bodies["tiny"] = blocks(.8, .8)
+            write_suite(folder, base_plan(), bodies)
+            self.assertEqual(self.memory.replay("D001", plan),
+                             dict(same_inputs=False, same_results=False, previous="ACCEPT", current="REJECT"))
+            write_suite(folder, base_plan(run="other"), bodies)
+            with self.assertRaisesRegex(ValueError, "Different frozen plan"):
+                self.memory.replay("D001", plan)
+            (folder / "page.blocks").write_text("bad")
+            with self.assertRaisesRegex(ValueError, "invalid suite"):
+                self.memory.replay("D001", plan)
+        self.assertFalse(history.exists())
+        self.assertEqual(self.memory.decision("D001")["status"], "proposed")
+        data = (self.memory.directory / "D001.md").read_text()
+        for private in ("confirm-001", "tree-B", str(folder), "ABBA", "return 1"):
+            self.assertNotIn(private, data)
 
 
 if __name__ == "__main__":

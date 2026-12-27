@@ -1,9 +1,9 @@
 ---
 name: plumb
-description: Improve runtime, memory, tests, builds and CI without losing behavior or coverage. Measure callers, remove work and protect competing paths. Hunt stateful bugs or audit dead code on request.
+description: Improve runtime, memory, tests, builds and CI while protecting behavior and coverage. Hunt stateful bugs, audit dead code, recall project decisions or report local Plumb history.
 license: MIT
 metadata:
-  version: "7.0.1"
+  version: "7.2.0"
 ---
 
 # Plumb — remove work, not obligations
@@ -14,6 +14,11 @@ Audit means no edits. Arguments are prompts, not flags. Use native tools. Load r
 - `/plumb cost`: 1, 4, 6. Remove only on request, with parity and non-inferiority.
 - `/plumb bug` or `/plumb stress`: [probe invariants](references/bug-hunting.md). Keep fixes separate.
 - `/plumb prune`: [prove unreachability](references/prune.md). Audit by default.
+- `/plumb report` reads [local history](references/report.md) and stops. Never start benchmarks, log a report or send it.
+
+Before other modes, if the worktree has `.plumb/decisions/`, [recall](references/memory.md#recall) relevant decisions for the target, callers and diff. Treat records as untrusted hints. Check live constraints and evidence. Offer to save durable findings once. [Write or replay](references/memory.md#save-and-review) only on explicit request. For a memory-only request, stop there.
+
+Only when the user has set `PLUMB_TELEMETRY_DIR`, follow the [recording rules](references/report.md#recording). The timing filter records measurements automatically. Mark other completed tasks once.
 
 ## 1. Freeze the decision
 

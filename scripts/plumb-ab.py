@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plumb 7.0.1 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
+"""Plumb 7.2.0 — fixed-sample ABBA/BAAB sign bounds. Standard library only.
 
 Confirmation requires --blocks N --parity (single case) or --suite PLAN.json
 (frozen native speed suite). Use --preflight PLAN.json [--q DECIMAL] before
@@ -661,13 +661,21 @@ def run_preflight(argv):
     ), rc)
 
 
-def run_suite(argv):
-    def reject(exit_code, reason, extra=None, scope='relative_timing_only'):
-        payload = dict(scope=scope, verdict='REJECT', exit_code=exit_code, reason=reason)
-        if extra:
-            payload.update(extra)
-        print(json.dumps(payload, allow_nan=False))
-        return exit_code
+def record_timing_result(mode, verdict, speedup_x=None):
+    if not os.environ.get('PLUMB_TELEMETRY_DIR'):
+        return
+    try:
+        from plumb_report import record_measurement
+        record_measurement(mode, verdict, speedup_x)
+    except (ImportError, OSError, ValueError):
+        # History is optional. Preserve the original decision and stdout protocol.
+        print('Plumb could not record local history.', file=sys.stderr)
+
+
+def evaluate_suite(argv, *, evidence_hash=None):
+    """Score without printing or recording. Fingerprint exactly the bytes scored."""
+    def reject(exit_code, reason, scope='relative_timing_only'):
+        return dict(scope=scope, verdict='REJECT', exit_code=exit_code, reason=reason)
 
     if len(argv) not in (2, 3) or argv[0] != '--suite' or (len(argv) == 3 and argv[2] != '--json'):
         return reject(2, 'suite syntax is: --suite PLAN.json [--json]')
@@ -682,6 +690,8 @@ def run_suite(argv):
         return reject(2, str(exc))
 
     scope = 'paired_timing_only' if plan['min_save_ns'] is not None else 'relative_timing_only'
+    if evidence_hash is not None:
+        evidence_hash.update(bytes.fromhex(plan['plan_sha256']))
     ev_dir = plan_path.parent
     expected_files = {f'{cid}.blocks': cid for cid, _ in plan['ordered_roles']}
     expected_entries = set(expected_files.keys()) | {plan_path.name}
@@ -718,6 +728,8 @@ def run_suite(argv):
         expected_n = plan['case_blocks'][cid]
         try:
             raw_bytes, ino = open_regular_nofollow(fpath, max_bytes=MAX_CASE_BYTES)
+            if evidence_hash is not None:
+                evidence_hash.update(hashlib.sha256(raw_bytes).digest())
             if ino in seen_inos:
                 raise ValueError('reused or aliased inode')
             seen_inos.add(ino)
@@ -823,7 +835,16 @@ def run_suite(argv):
     )
     if extra_entries:
         payload['extra_files'] = extra_entries
+    return payload
+
+
+def run_suite(argv):
+    payload = evaluate_suite(argv)
     print(json.dumps(payload, allow_nan=False))
+    rc = payload['exit_code']
+    if rc != 2:
+        primary_id = payload['expected_ids'][0]
+        record_timing_result('suite', payload['verdict'], payload['cases'][primary_id].get('speedup_x'))
     return rc
 
 
@@ -868,7 +889,10 @@ def main(argv=None):
         verdict, reason = 'PARITY_MISMATCH', str(exc)
     except (ValueError, OSError, OverflowError) as exc:
         verdict, reason = 'INVALID', str(exc)
-    return report(out, verdict, reason, '--json' in argv)
+    rc = report(out, verdict, reason, '--json' in argv)
+    if rc != 2:
+        record_timing_result('guard' if a.guard else 'primary', verdict, out.get('speedup_x'))
+    return rc
 
 
 if __name__ == '__main__':

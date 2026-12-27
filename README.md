@@ -1,4 +1,4 @@
-# Plumb v7.0.1
+# Plumb v7.2.0
 
 A coding-agent skill for runtime, memory, test, build and CI performance, invariant-directed bug hunting and dead-code audits.
 
@@ -12,6 +12,19 @@ Or point your agent at [SKILL.md](SKILL.md). Arguments are prompts:
 - `/plumb cost` — [challenge a layer](references/multipliers.md#layer-ablation) against a direct path. Simplicity breaks ties only among eligible alternatives.
 - `/plumb bug` or `/plumb stress` — [target and validate risky transitions](references/bug-hunting.md) (including spec validators and fast/SIMD/fallback path parity).
 - `/plumb prune` — [prove unreachability](references/prune.md). Audit by default.
+- `/plumb report` — [summarize project decisions, local measurements and agent marks](references/report.md). The shareable preview omits decisions, dates and ratios.
+
+## Project memory
+
+Ask Plumb to “remember why we kept the direct path for tiny requests.” It saves one reviewable Markdown record under `.plumb/decisions/` only when asked. Files can travel with the project through normal Git review. Plumb never stages or publishes them.
+
+On later tasks the agent [looks up relevant decisions](references/memory.md) and checks their files, symbols, callers, dependencies and tests. The initial answer contains at most three hints and 1,200 characters. Changed assumptions and competing decisions trigger review. A user can also ask Plumb to rescore a saved native suite against the original local evidence.
+
+Memory works with telemetry off and Python's standard library alone. Python symbols use the built-in AST. When available, the optional `ast-grep` CLI can track [definitions in other languages](references/memory.md#symbol-tracking), including Rust, Go, TypeScript and C++. Plumb keeps a whole-file fallback for teammates without the tool. There is no automatic installation, background service or persistent search database.
+
+## Optional local history
+
+History is off by default. To opt in, set `PLUMB_TELEMETRY_DIR` to a private absolute directory outside your repository and evidence directories in the environment that runs Plumb. For example, run `export PLUMB_TELEMETRY_DIR="$HOME/.local/state/plumb"` before starting the agent. Unset it to stop recording. The skill sends nothing. A user can review the counts and choose to share them manually.
 
 ## Evidence
 

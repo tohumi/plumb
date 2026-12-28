@@ -11,14 +11,14 @@ Base `v7.2.0`. The coordinator owns shared documentation and release metadata. C
 | A1 | Privacy contract · coordinator · references | — | Data inventory, consent, network visibility, retention, threat limits and deletion documented | Done · [consent and fields](references/report.md#voluntary-sharing) |
 | A2 | Receiver · service agent · analytics/ | A1 | Strict small requests, rejection tests, atomic counters, no raw event table or public reads, bounded write load | Done · [collector tests](analytics/worker.test.mjs) passed |
 | A3 | Sender · client agent · scripts/ | A1 | Off by default, local history alone stays offline, no backfill, no identifiers, no redirects, failure preserves verdicts | Done · [sharing tests](scripts/plumb-ab.test.py) passed |
-| A4 | Author view · tooling agent · analytics/ | A2 | Account-only aggregate view with separate sources, synthetic data excluded, no user estimates | Done · [private snapshot](analytics/README.md#private-dashboard), 7/30/90 days |
+| A4 | Author view · tooling agent · analytics/ | A2 | Account-only aggregate view with separate sources, synthetic data excluded, no user estimates | Live · [owner dashboard](analytics/README.md#live-dashboard), 7/30/90 days |
 | A5 | Independent checks · verification agent · tests | A2–A4 | Cross-language payload fixture, disabled network, invalid input, concurrent writes, retention and consent withdrawal tests | Done · 43 Python and 3 Worker tests. Offline fallback suite passed with 2 optional tests skipped |
 | A6 | Production · operator | A5 + deployment approval | Confirm endpoint ownership, logs, rate limits and aggregate-only storage. Submit a synthetic batch and verify the private view. Document rollback | Live · [operation and rollback](analytics/README.md#build-check-and-operate). Two synthetic packets verified, no public reads |
 | A7 | Release · coordinator | A5 | Verify package with and without ast-grep, prior local-only behavior, installation, remote commit and tag. Link operational status | Release · [v7.3.0](https://github.com/tohumi/plumb/tree/v7.3.0) · see verification below |
 
 ### Operational status
 
-The collector accepts protocol 1 at `metrics.tohumi.com/v1/counts`. The deployment uses an isolated D1 database, no public read endpoint, no Worker logs, no traces and no Logpush. Two synthetic submissions produced 16 test counts excluded from the author dashboard. The private snapshot showed zero participant counts at release. Retention runs on ingestion. A scheduled trigger was unavailable for this account.
+The [private dashboard](https://metrics.tohumi.com) polls every 15 seconds while visible. Access requires the owner email and WebAuthn. The collector accepts protocol 1 at `metrics.tohumi.com/v1/counts`. The deployment uses an isolated D1 database, no public read endpoint, no Worker logs, no traces and no Logpush. Two synthetic submissions produced 16 test counts excluded from the author dashboard. The private snapshot showed zero participant counts at release. Retention runs on ingestion. A scheduled trigger was unavailable for this account.
 
 For the release check, run `python3 -B scripts/plumb-ab.test.py`, `node --test analytics/worker.test.mjs` and compare the extracted archive to the installed files. Verify the remote tag resolves to the release commit. No live user history is needed.
 

@@ -640,7 +640,7 @@ class SharingTests(unittest.TestCase):
                          PLUMB_TELEMETRY_DIR=str(self.directory))
         env.start()
         self.addCleanup(env.stop)
-        transport = patch("plumb_usage.http.client.HTTPSConnection")
+        transport = patch("http.client.HTTPSConnection")
         self.connection = transport.start()
         self.addCleanup(transport.stop)
         self.client = self.connection.return_value
@@ -649,6 +649,33 @@ class SharingTests(unittest.TestCase):
     def mark(self, count=1):
         for _ in range(count):
             self.report.append_event(self.report.history_path(), "agent", "bug")
+
+    def test_local_report_skips_transport_imports(self):
+        self.usage.set_sharing(True)
+        self.mark()
+        probe = """
+import sys
+sys.path.insert(0, sys.argv.pop())
+import plumb_report
+assert plumb_report.main() == 0
+assert not {'http.client', 'ssl'}.intersection(sys.modules)
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(Path(REPORT).parent)],
+                                cwd=self.home, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Usage sharing · on", result.stdout)
+
+    def test_consent_path_escapes_uri_characters(self):
+        home = self.home / ("owner %23 # é" if os.name == "nt" else "owner %23 # ? é")
+        directory = home / ".local/state/plumb"
+        with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home),
+                        PLUMB_TELEMETRY_DIR=str(directory)):
+            self.usage.set_sharing(True)
+            self.assertTrue(self.usage.sharing_enabled(directory))
+            self.mark()
+            self.usage.set_sharing(False)
+            self.assertFalse(self.usage.sharing_enabled(directory))
+        self.connection.assert_not_called()
 
     def test_no_backfill_and_fixed_wire_format(self):
         self.mark(16)
@@ -698,8 +725,11 @@ class SharingTests(unittest.TestCase):
             self.client.request.side_effect = TimeoutError()
             for _ in range(9):
                 self.report.record_measurement("suite", "REJECT")
-        self.assertEqual(self.client.request.call_count, 2)
-        self.assertEqual(len(self.report.history_path().read_text().splitlines()), 17)
+            from http.client import HTTPException
+            self.client.request.side_effect = HTTPException()
+            self.mark(8)
+        self.assertEqual(self.client.request.call_count, 3)
+        self.assertEqual(len(self.report.history_path().read_text().splitlines()), 25)
 
     def test_parallel_marks_use_complete_batches(self):
         from concurrent.futures import ThreadPoolExecutor

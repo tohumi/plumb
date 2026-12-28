@@ -3,7 +3,7 @@ name: plumb
 description: Improve runtime, memory, tests, builds and CI while protecting behavior and coverage. Hunt stateful bugs, audit dead code, recall project decisions or report local Plumb history.
 license: MIT
 metadata:
-  version: "7.3.0"
+  version: "7.3.1"
 ---
 
 # Plumb — remove work, not obligations

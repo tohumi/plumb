@@ -1,6 +1,5 @@
 """Render local Plumb history as Markdown. Reports never transmit data."""
 
-import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import json
@@ -11,7 +10,7 @@ import re
 import stat
 import sys
 
-VERSION = '7.3.0'
+VERSION = '7.3.1'
 DIRECTORY = 'PLUMB_TELEMETRY_DIR'
 MODES = ('performance', 'cost', 'bug', 'stress', 'prune')
 SINGLE = ('PASS', 'CONFIRMED_REGRESSION', 'PARITY_MISMATCH', 'INSUFFICIENT_EVIDENCE')
@@ -168,13 +167,22 @@ def render_report(events, share=False):
     return '\n'.join(lines)
 
 
-def main():
+def parse_options(argv):
+    if not argv:
+        return False, None
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--share', action='store_true', help='preview counts only, without dates or ratios')
     action.add_argument('--mark', choices=MODES, help='record one agent-reported task without a measurement')
-    args = parser.parse_args()
-    if not args.share and not args.mark and Path('.plumb').is_dir():
+    args = parser.parse_args(argv)
+    return args.share, args.mark
+
+
+def main():
+    share, mark = parse_options(sys.argv[1:])
+    if not share and not mark and Path('.plumb').is_dir():
         try:
             from plumb_memory import ProjectMemory
             summary = ProjectMemory(Path.cwd()).summary()
@@ -186,11 +194,11 @@ def main():
         path = history_path()
         if path is None:
             print('Local telemetry is off. To opt in, set PLUMB_TELEMETRY_DIR to a private absolute directory.')
-            return 2 if args.mark else 0
-        if args.mark:
-            append_event(path, 'agent', args.mark)
+            return 2 if mark else 0
+        if mark:
+            append_event(path, 'agent', mark)
             return 0
-        if not args.share:
+        if not share:
             enabled = False
             if (path.parent / SHARING_STATE).exists():
                 try:
@@ -202,10 +210,10 @@ def main():
         try:
             stream = open_history(path, append=False)
         except FileNotFoundError:
-            print(render_report([], args.share))
+            print(render_report([], share))
         else:
             with stream:
-                print(render_report(read_history(stream), args.share))
+                print(render_report(read_history(stream), share))
         return 0
     except (OSError, ValueError):
         print('Cannot access Plumb history. Check the directory and private file permissions.', file=sys.stderr)

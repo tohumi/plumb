@@ -14,9 +14,10 @@ async function signingKey(issuer, kid) {
   if (cached?.issuer !== issuer || now >= cached.until ||
       (!cached.keys.has(kid) && now >= cached.refresh)) {
     const response = await fetch(issuer + '/cdn-cgi/access/certs', {
-      redirect: 'error', signal: AbortSignal.timeout(5000),
+      // Workers without fetch_redirect_error reject 'error' before sending the request.
+      redirect: 'manual', signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok) throw Error('Signing keys unavailable');
+    if (response.status !== 200) throw Error('Signing keys unavailable');
     const {keys} = await response.json();
     const verified = new Map();
     for (const key of keys) {

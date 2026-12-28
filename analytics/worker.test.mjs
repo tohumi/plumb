@@ -109,10 +109,13 @@ test('verify issuer, owner, audience, expiry and protected aggregates using loca
   const claims = {type:'app',iss:issuer,sub:'local-user',aud:['local-app'],email,iat:now-2,exp:now+1200,nbf:now-2};
   Object.assign(env,{ACCESS_AUD:'local-app',ACCESS_ISSUER:issuer,
     OWNER_DIGEST:Buffer.from(await crypto.subtle.digest('SHA-256',Buffer.from(email))).toString('hex')});
+  let redirect = true;
   t.mock.method(globalThis,'fetch',async (url,options)=>{
     assert.equal(url,issuer+'/cdn-cgi/access/certs');
-    assert.equal(options.redirect,'error');
-    return Response.json({keys:[{...pub,kid:'fixture',use:'sig'}]});
+    assert.equal(options.redirect,'manual');
+    const jwks = {keys:[{...pub,kid:'fixture',use:'sig'}]};
+    if (redirect) return Response.json(jwks,{status:302,headers:{Location:'https://other.invalid/'}});
+    return Response.json(jwks);
   });
   async function request(changes={},path='/dashboard/api'){
     const data=encode({alg:'RS256',kid:'fixture'})+'.'+encode({...claims,...changes});
@@ -120,6 +123,9 @@ test('verify issuer, owner, audience, expiry and protected aggregates using loca
     const headers={'Cf-Access-Jwt-Assertion':data+'.'+Buffer.from(signature).toString('base64url')};
     return worker.fetch(new Request(origin+path,{headers}),env,{'/dashboard':'page'});
   }
+  assert.equal((await request()).status,403);
+  redirect = false;
+  assert.equal((await request()).status,200);
   for(const changes of [{email:'other@example.invalid'},{iss:'https://other.invalid'},{aud:['other-app']},
       {exp:now-1},{nbf:now+600},{type:'org'},{sub:''},{exp:now+86400}]){
     assert.equal((await request(changes)).status,403);

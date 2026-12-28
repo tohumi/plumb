@@ -1,14 +1,14 @@
 """Voluntary aggregate sharing. Never read the event log or accept a destination from a project."""
 
+from _thread import allocate_lock
 from contextlib import closing
-import http.client
 import json
 import os
 from pathlib import Path
 import sqlite3
-import ssl
 import stat
 import sys
+from urllib.parse import quote_from_bytes
 
 HOST = 'metrics.tohumi.com'
 RELEASE = '7.3'
@@ -22,6 +22,8 @@ BUCKETS = (
 )
 STATE = 'sharing-v1.sqlite'
 EMPTY = '0' * len(BUCKETS)
+# Serialize local SQLite connections on macOS too. Never hold this during a POST.
+_DB_LOCK = allocate_lock()
 
 
 def _private(path, folder=False):
@@ -36,7 +38,14 @@ def _open(directory, *, readonly=False):
     path = directory / STATE
     _private(path)
     mode = 'ro' if readonly else 'rw'
-    return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=1)
+    # Path.as_uri() imports the HTTP stack on recent Python versions.
+    if os.name == 'posix':
+        uri = 'file://' + quote_from_bytes(os.fsencode(path))
+    elif os.name == 'nt' and path.drive.endswith(':'):
+        uri = 'file:///' + quote_from_bytes(os.fsencode(path.as_posix()), safe='/:')
+    else:
+        uri = path.as_uri()
+    return sqlite3.connect(uri + '?mode=' + mode, uri=True, timeout=1)
 
 
 def _consent_location():
@@ -61,7 +70,7 @@ def set_sharing(enabled):
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     elif not path.exists():
         return
-    with closing(_open(directory)) as db, db:
+    with _DB_LOCK, closing(_open(directory)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS sharing (id INTEGER PRIMARY KEY CHECK(id=1), '
                    'enabled INTEGER NOT NULL, counts TEXT NOT NULL)')
         db.execute('INSERT INTO sharing VALUES(1, ?, ?) ON CONFLICT(id) DO UPDATE SET '
@@ -73,14 +82,14 @@ def sharing_enabled(directory):
     try:
         if directory != _consent_location() or not (directory / STATE).exists():
             return False
-        with closing(_open(directory, readonly=True)) as db:
+        with _DB_LOCK, closing(_open(directory, readonly=True)) as db:
             return db.execute('SELECT enabled FROM sharing WHERE id=1').fetchone() == (1,)
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         return False
 
 
 def _next_batch(directory, bucket):
-    with closing(_open(directory)) as db, db:
+    with _DB_LOCK, closing(_open(directory)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT counts FROM sharing WHERE id=1 AND enabled=1').fetchone()
         if not row:
@@ -100,11 +109,17 @@ def _next_batch(directory, bucket):
 
 
 def _post(payload):
+    import http.client
+    import ssl
+
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_default_certs()
-    with closing(http.client.HTTPSConnection(HOST, timeout=2, context=context)) as connection:
-        connection.request('POST', '/v1/counts', body=payload, headers={'Content-Type': 'application/json'})
-        return connection.getresponse().status == 204
+    try:
+        with closing(http.client.HTTPSConnection(HOST, timeout=2, context=context)) as connection:
+            connection.request('POST', '/v1/counts', body=payload, headers={'Content-Type': 'application/json'})
+            return connection.getresponse().status == 204
+    except http.client.HTTPException:
+        return False
 
 
 def count_event(directory, source, mode, verdict):
@@ -115,5 +130,5 @@ def count_event(directory, source, mode, verdict):
         payload = _next_batch(directory, bucket)
         if payload is not None and sharing_enabled(directory) and not _post(payload):
             print('Plumb skipped an optional usage batch.', file=sys.stderr)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error, http.client.HTTPException):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
         print('Plumb skipped optional usage sharing.', file=sys.stderr)
